@@ -47,7 +47,16 @@ def prepare_alphaearth(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, np.ndar
     missing = gdf[alpha_columns].isna().any(axis=1).sum()
     print(f"Buildings with missing AlphaEarth values: {missing:,}")
 
-    analysis = gdf.dropna(subset=alpha_columns).reset_index(drop=True)
+    # Fit on rows in a stable order (source feature ID, which is consistent
+    # across runs and releases, then integrated_id): with a fixed random_state
+    # the Isolation Forest then gives identical results on identical data,
+    # regardless of download order.
+    sort_keys = [c for c in ("geometry_source_id", ID_FIELD) if c in gdf.columns]
+    analysis = (
+        gdf.dropna(subset=alpha_columns)
+        .sort_values(sort_keys, kind="stable")
+        .reset_index(drop=True)
+    )
     print(f"Buildings retained for Isolation Forest/t-SNE: {len(analysis):,}")
     X = analysis[alpha_columns].to_numpy(dtype=np.float32)
     return analysis, X, alpha_columns

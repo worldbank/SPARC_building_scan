@@ -33,6 +33,10 @@ GOOGLE25D_DATE = pd.Timestamp("2023-06-30", tz="UTC")
 STRONG_BUILT_PROBABILITY = 0.30
 GOOGLE25D_LOW_PRESENCE = 0.10  # Rule B: presence at/below this is "Google sees no building"
 GOOGLE25D_HIGH_PRESENCE = 0.50  # Rule A: presence at/above this supports the building (same cut as step 1 height gating)
+# Rule A: minimum Isolation Forest score (higher = more anomalous; outliers
+# score > 0). Footprints just past the 5% outlier cut flip between runs, so
+# only clear outliers count.
+OUTLIER_SCORE_MARGIN = 0.025
 
 
 def apply_screening(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
@@ -40,7 +44,10 @@ def apply_screening(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDat
     is_osm = gdf["geometry_source"].astype(str).eq("OpenStreetMap")
     dw_class = gdf["dw_top_class_name"].astype(str).str.lower()
     dw_probability = pd.to_numeric(gdf["dw_top_probability"], errors="coerce")
-    alpha_outlier = gdf["isolation_forest_outlier"].fillna(False).astype(bool)
+    outlier_score = pd.to_numeric(gdf["isolation_forest_score"], errors="coerce")
+    alpha_outlier = gdf["isolation_forest_outlier"].fillna(False).astype(bool) & (
+        outlier_score >= OUTLIER_SCORE_MARGIN
+    )
     geometry_confidence = gdf["geometry_confidence"].astype(str).str.lower()
     presence = pd.to_numeric(gdf["google_building_presence"], errors="coerce")
 
@@ -52,7 +59,7 @@ def apply_screening(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDat
     strong_built = (dw_class == "built") & (dw_probability.fillna(0) >= STRONG_BUILT_PROBABILITY)
     protected = recent_osm | strong_built
 
-    # Rule A: AlphaEarth outlier + weak/non-built Dynamic World + no high Google
+    # Rule A: clear AlphaEarth outlier (score >= margin) + weak/non-built Dynamic World + no high Google
     # presence + non-high geometry confidence. A footprint with no Google
     # coverage has no presence support, so it can still match.
     weak_or_non_built = (dw_class != "built") | dw_probability.isna() | (dw_probability < STRONG_BUILT_PROBABILITY)
