@@ -106,3 +106,5 @@ venv/
 *.parquet
 *.tif
 *.tiff
+
+/scratch

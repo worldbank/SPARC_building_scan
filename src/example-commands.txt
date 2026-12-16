@@ -23,7 +23,7 @@ python 3_outdated_segments/run_workflow.py \
 
 
 uv venv --python 3.12
-.venv/Scripts/activate
+.venv\Scripts\activate
 uv pip install -r requirements.txt
 
 python 1_data_integration/run_workflow.py ^
@@ -47,4 +47,33 @@ python 3_outdated_segments/run_workflow.py ^
 .venv\Scripts\python.exe ./2_data_cleaning\2_drop_false_positives.py ^
   --city malakal ^
   --data-root C:\Users\WB514197\tmp\sparc\workflow ^
+  --force
+
+python 1_data_integration/run_workflow.py ^
+  --city-name "Juba" ^
+  --aoi C:/Users/WB514197/tmp/sparc/data/SPARC_AOI_Juba.geojson ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --skip-gba-height
+
+python 2_data_cleaning/run_workflow.py ^
+  --city "juba" ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --ee-project sparc-512301 ^
+  --force
+
+python 3_outdated_segments/run_workflow.py ^
+  --city "malakal" ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --segments C:/Users/WB514197/tmp/sparc/data/malakal/h3_cells_res9_filled.geojson ^
+  --segments-id-field h3 ^
+  --force
+
+python 3_outdated_segments/run_workflow.py ^
+  --city "malakal" ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --segments C:/Users/WB514197/tmp/sparc/data/malakal/h3_cells_res9_filled.geojson ^
+  --segments-id-field h3
+  
+  
+   ^
   --force

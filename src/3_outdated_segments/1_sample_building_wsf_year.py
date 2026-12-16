@@ -27,6 +27,9 @@ import pandas as pd
 import rasterio
 import shapely
 from dateutil.relativedelta import relativedelta
+from rasterio.features import rasterize
+from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing  # noqa: E402
@@ -43,6 +46,109 @@ def epoch_to_year(epoch) -> float:
         return np.nan
     d = EPOCH_START + relativedelta(months=int(epoch) * EPOCH_MONTHS)
     return d.year + (d.month - 1) / 12
+
+
+def _pixel_window(bounds, transform, shape, pad: float = 0.0) -> tuple[int, int, int, int]:
+    """Row/col slice (r0, r1, c0, c1) covering bounds (+pad), clipped to the array."""
+    minx, miny, maxx, maxy = bounds
+    inv = ~transform
+    cols, rows = zip(*(inv * (x, y) for x in (minx - pad, maxx + pad) for y in (miny - pad, maxy + pad)))
+    r0, r1 = max(int(np.floor(min(rows))), 0), min(int(np.ceil(max(rows))) + 1, shape[0])
+    c0, c1 = max(int(np.floor(min(cols))), 0), min(int(np.ceil(max(cols))) + 1, shape[1])
+    return r0, r1, c0, c1
+
+
+def _footprint_epochs(arr: np.ndarray, transform, geoms: np.ndarray) -> np.ndarray:
+    """Majority non-zero epoch among the pixels each footprint touches (0 if none).
+
+    Ties go to the earliest epoch (np.argmax returns the first maximum).
+    """
+    out = np.zeros(len(geoms), dtype="int16")
+    for i, geom in enumerate(geoms):
+        if geom is None or geom.is_empty:
+            continue
+        r0, r1, c0, c1 = _pixel_window(geom.bounds, transform, arr.shape)
+        if r0 >= r1 or c0 >= c1:
+            continue
+        window = Window(c0, r0, c1 - c0, r1 - r0)
+        sub = arr[r0:r1, c0:c1]
+        mask = rasterize(
+            [(geom, 1)], out_shape=sub.shape, transform=window_transform(window, transform),
+            all_touched=True, fill=0, dtype="uint8",
+        ).astype(bool)
+        vals = sub[mask]
+        vals = vals[vals > 0]
+        if vals.size:
+            out[i] = np.bincount(vals).argmax()
+    return out
+
+
+def _nearest_epochs(arr: np.ndarray, transform, geoms: gpd.GeoSeries, max_distance: float):
+    """Epoch of the nearest built-up pixel within max_distance of each footprint.
+
+    Distance is footprint-to-pixel-edge. Equidistant pixels resolve to the
+    earliest epoch. Returns (epoch, distance) arrays; 0 / NaN where none found.
+    """
+    epochs = np.zeros(len(geoms), dtype="int16")
+    dists = np.full(len(geoms), np.nan)
+    if len(geoms) == 0 or max_distance <= 0:
+        return epochs, dists
+
+    # Only built pixels near the remaining footprints.
+    r0, r1, c0, c1 = _pixel_window(geoms.total_bounds, transform, arr.shape, pad=max_distance)
+    rows, cols = np.nonzero(arr[r0:r1, c0:c1] > 0)
+    if rows.size == 0:
+        return epochs, dists
+    rows, cols = rows + r0, cols + c0
+    xa, ya = transform * (cols, rows)
+    xb, yb = transform * (cols + 1, rows + 1)
+    pixels = gpd.GeoDataFrame(
+        {"pix_epoch": arr[rows, cols].astype("int16")},
+        geometry=shapely.box(np.minimum(xa, xb), np.minimum(ya, yb), np.maximum(xa, xb), np.maximum(ya, yb)),
+        crs=geoms.crs,
+    )
+    left = gpd.GeoDataFrame({"pos": np.arange(len(geoms))}, geometry=geoms.to_numpy(), crs=geoms.crs)
+    near = gpd.sjoin_nearest(left, pixels, how="inner", max_distance=max_distance, distance_col="dist")
+    near = near.sort_values(["pos", "dist", "pix_epoch"]).drop_duplicates("pos")
+    epochs[near["pos"].to_numpy()] = near["pix_epoch"].to_numpy()
+    dists[near["pos"].to_numpy()] = near["dist"].to_numpy()
+    return epochs, dists
+
+
+def sample_wsf_epochs(geoms: gpd.GeoSeries, wsf_path: Path, max_distance: float):
+    """Assign a WSF epoch to each building footprint.
+
+    1. footprint: majority non-zero epoch among all pixels the footprint touches.
+    2. nearest:   for the rest, the nearest built-up pixel within max_distance.
+    3. none:      epoch 0 (no built-up detected nearby).
+    """
+    with rasterio.open(wsf_path) as src:
+        if src.crs is not None and geoms.crs is not None and src.crs != geoms.crs:
+            geoms = geoms.to_crs(src.crs)
+        arr = src.read(1)
+        transform = src.transform
+        if src.nodata is not None:
+            arr = np.where(arr == src.nodata, 0, arr)
+    arr = np.clip(arr, 0, None).astype("int16")
+
+    epochs = _footprint_epochs(arr, transform, geoms.to_numpy())
+    method = np.where(epochs > 0, "footprint", "none").astype(object)
+    dist = np.where(epochs > 0, 0.0, np.nan)
+
+    missing = np.flatnonzero(epochs == 0)
+    near_epochs, near_dist = _nearest_epochs(arr, transform, geoms.iloc[missing], max_distance)
+    found = near_epochs > 0
+    epochs[missing[found]] = near_epochs[found]
+    method[missing[found]] = "nearest"
+    dist[missing[found]] = near_dist[found]
+
+    counts = pd.Series(method).value_counts()
+    print(
+        "WSF epoch assignment: "
+        + ", ".join(f"{k}={counts.get(k, 0):,}" for k in ["footprint", "nearest", "none"])
+        + f" (max_distance={max_distance:g} m)"
+    )
+    return epochs, method, dist
 
 
 def load_segments(path: Path, layer: str | None, id_field: str | None, crs) -> tuple[gpd.GeoDataFrame, str]:
@@ -116,14 +222,13 @@ def run(city, args) -> None:
     wsf_path = city.sources_dir / "wsf" / f"{city.slug}_wsf.tif"
     if not wsf_path.exists():
         raise FileNotFoundError(f"{wsf_path} not found. Run 0_download_wsf.py first.")
-    with rasterio.open(wsf_path) as src:
-        xs = shapely.get_x(points.geometry.to_numpy())
-        ys = shapely.get_y(points.geometry.to_numpy())
-        samples = np.array([v[0] for v in src.sample(zip(xs, ys), indexes=1)], dtype="int16")
+    samples, method, dist = sample_wsf_epochs(buildings.geometry, wsf_path, args.max_distance)
 
     buildings_wsf = pd.DataFrame({
         "segment_id": segment_id.to_numpy(),
         "wsf_epoch": samples,
+        "wsf_method": method,
+        "wsf_dist_m": dist,
     })
     buildings_wsf["wsf_year"] = buildings_wsf["wsf_epoch"].apply(epoch_to_year)
 
@@ -150,6 +255,8 @@ def run(city, args) -> None:
     buildings["segment_id"] = buildings_wsf["segment_id"].to_numpy()
     buildings["wsf_epoch"] = buildings_wsf["wsf_epoch"].to_numpy()
     buildings["wsf_year"] = buildings_wsf["wsf_year"].to_numpy()
+    buildings["wsf_method"] = buildings_wsf["wsf_method"].to_numpy()
+    buildings["wsf_dist_m"] = buildings_wsf["wsf_dist_m"].to_numpy()
     buildings.to_file(buildings_path, layer=BUILDINGS_WSF_LAYER, driver="GPKG")
     print(f"Saved: {buildings_path} (layer: {BUILDINGS_WSF_LAYER})")
 
@@ -160,6 +267,11 @@ def main() -> None:
     parser.add_argument("--segments", required=True, help="Path to an external segments polygon file")
     parser.add_argument("--segments-layer", help="Layer name, if the segments file has multiple layers")
     parser.add_argument("--segments-id-field", help="Segment ID column (default: auto-detect, else assign)")
+    parser.add_argument(
+        "--max-distance", type=float, default=10.0,
+        help="Max distance (m, in the buildings' CRS) to the nearest built-up WSF pixel for buildings "
+             "whose own footprint pixels are all non-built (default: 10)",
+    )
     parser.add_argument("--force", action="store_true")
     add_data_root_arg(parser)
     args = parser.parse_args()
