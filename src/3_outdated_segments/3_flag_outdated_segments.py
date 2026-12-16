@@ -10,6 +10,12 @@ A segment is flagged when ALL of:
 The %-change and coverage thresholds are temporary placeholders (per spec:
 TBC) -- the absolute-area threshold (10,000 m^2) is the one concrete value
 given in the spec.
+
+Each segment is also classed as "High" or "Low" density from its buildings per
+km^2 (density >= threshold -> High). The threshold is --density-threshold if
+given, otherwise the median density of segments that contain buildings. The
+`review` column combines both: "True High Density", "True Low Density", or
+"False" (not outdated).
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ def run(city, args) -> None:
     if not input_gpkg.exists():
         raise FileNotFoundError(f"{input_gpkg} not found. Run 2_compute_settled_change.py first.")
     output_gpkg = city.outputs_dir / "outdated_segments.gpkg"
+    density_rule = "median" if args.density_threshold is None else f"fixed:{args.density_threshold:g}"
     previous = gpd.read_file(output_gpkg, rows=1) if output_gpkg.exists() else None
     same_thresholds = previous is not None and all(
         column in previous and float(previous[column].iloc[0]) == float(value)
@@ -43,7 +50,7 @@ def run(city, args) -> None:
             ("change_abs_m2_threshold", args.change_abs_m2_threshold),
             ("min_building_count", args.min_building_count),
         ]
-    )
+    ) and "density_threshold_rule" in previous and previous["density_threshold_rule"].iloc[0] == density_rule
     if same_thresholds and skip_existing(output_gpkg, args.force, [input_gpkg]):
         return
 
@@ -65,16 +72,39 @@ def run(city, args) -> None:
     exceeds_abs = has_baseline & (segments["change_abs_m2"] > args.change_abs_m2_threshold)
 
     segments["outdated"] = exceeds_pct & exceeds_abs & non_trivial_coverage
+
+    # Density: buildings per km^2 of segment area (segments are in the
+    # projected analysis CRS, so area is in m^2).
+    area_km2 = segments.geometry.area / 1e6
+    segments["building_density_per_km2"] = np.where(
+        area_km2 > 0, segments["building_count"] / area_km2, np.nan
+    )
+    if args.density_threshold is None:
+        populated = segments["building_count"] > 0
+        density_threshold = float(segments.loc[populated, "building_density_per_km2"].median())
+    else:
+        density_threshold = float(args.density_threshold)
+    segments["density_class"] = np.where(
+        segments["building_density_per_km2"] >= density_threshold, "High", "Low"
+    )
+    segments["review"] = np.where(
+        segments["outdated"], "True " + segments["density_class"] + " Density", "False"
+    )
     # Thresholds stored on every row, so the output documents how it was made.
     segments["change_pct_threshold"] = args.change_pct_threshold
     segments["change_abs_m2_threshold"] = args.change_abs_m2_threshold
     segments["min_building_count"] = args.min_building_count
+    segments["density_threshold_per_km2"] = density_threshold
+    segments["density_threshold_rule"] = density_rule
 
     print(f"Segments with a computable change: {has_baseline.sum():,} / {len(segments):,}")
     print(f"Segments meeting non-trivial coverage (>= {args.min_building_count} buildings): {non_trivial_coverage.sum():,}")
     print(f"Segments exceeding %-change threshold (> {args.change_pct_threshold:.0%}): {exceeds_pct.sum():,}")
     print(f"Segments exceeding absolute-area threshold (> {args.change_abs_m2_threshold:,.0f} m^2): {exceeds_abs.sum():,}")
     print(f"Segments flagged outdated (all three): {segments['outdated'].sum():,}")
+    print(f"Density threshold ({density_rule}): {density_threshold:,.0f} buildings/km^2 -> "
+          f"High {int((segments['density_class'] == 'High').sum()):,}, Low {int((segments['density_class'] == 'Low').sum()):,}")
+    print("Review:", segments["review"].value_counts().to_dict())
 
     segments.to_file(output_gpkg, layer="outdated_segments", driver="GPKG")
     print(f"Saved: {output_gpkg}")
@@ -87,6 +117,11 @@ def main() -> None:
     parser.add_argument("--change-pct-threshold", type=float, default=CHANGE_PCT_THRESHOLD)
     parser.add_argument("--change-abs-m2-threshold", type=float, default=CHANGE_ABS_M2_THRESHOLD)
     parser.add_argument("--min-building-count", type=int, default=MIN_BUILDING_COUNT)
+    parser.add_argument(
+        "--density-threshold", type=float,
+        help="Buildings per km^2 at or above which a segment is High density "
+             "(default: median density of segments with buildings)",
+    )
     add_data_root_arg(parser)
     args = parser.parse_args()
 

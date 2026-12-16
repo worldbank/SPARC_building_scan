@@ -24,6 +24,7 @@ def main() -> None:
     parser.add_argument("--change-pct-threshold", type=float)
     parser.add_argument("--change-abs-m2-threshold", type=float)
     parser.add_argument("--min-building-count", type=int)
+    parser.add_argument("--density-threshold", type=float, help="Buildings/km^2 for High density (default: median)")
     parser.add_argument("--force", action="store_true")
     add_data_root_arg(parser)
     args = parser.parse_args()
@@ -63,6 +64,8 @@ def main() -> None:
         command.extend(["--change-abs-m2-threshold", str(args.change_abs_m2_threshold)])
     if args.min_building_count is not None:
         command.extend(["--min-building-count", str(args.min_building_count)])
+    if args.density_threshold is not None:
+        command.extend(["--density-threshold", str(args.density_threshold)])
     if args.force:
         command.append("--force")
     run_step(command)

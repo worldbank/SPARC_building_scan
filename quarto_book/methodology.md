@@ -208,7 +208,7 @@ For every footprint from step 2, we assign a WSF epoch:
 2. **Nearest:** if none of those pixels is built-up, the epoch of the nearest built-up pixel within **10 m** (`--max-distance`).
 3. **None:** otherwise, no epoch (0).
 
-The method used and the distance are recorded per building (`wsf_method`, `wsf_dist_m`) in the `buildings_wsf` layer of `best_available_footprints_cleaned.gpkg`. Within each segment, the baseline is the **lower quartile** of the WSF epoch among its own buildings with an epoch — the point below which the oldest quarter of the segment's *currently mapped* building stock sits. This is a per-segment reference point, reported as `baseline_epoch` and as a decimal year (`baseline_year`, e.g. epoch 1 = 2016.5).
+The method used and the distance are recorded per building (`wsf_method`, `wsf_dist_m`) in the `buildings_wsf` layer of `best_available_footprints_cleaned.gpkg`. Within each segment, the baseline is the **lower quartile** of the WSF epoch among its own buildings with an epoch — the point below which the oldest quarter of the segment's *currently mapped* building stock sits. This is a per-segment reference point rather than a single city-wide one because footprints were captured at different times in different parts of a city: an area built and mapped after 2016 gets a later baseline, so growth its footprints already capture is not counted as change. It is reported as `baseline_epoch` and as a decimal year (`baseline_year`, e.g. epoch 1 = 2016.5).
 
 *Why lower quartile, and why epoch 1 dominates in practice:* epoch 1 covers everything built before monitoring began in mid-2016, regardless of whether that was 1990 or 2015. In the cities tested so far, every segment's buildings include enough pre-2016 development that the lower quartile lands on epoch 1. The growth comparison in 3.3 still varies meaningfully by segment even when the baseline epoch does not. Segments are also given a `building_count`, used as a coverage gate in 3.4.
 
@@ -233,9 +233,11 @@ An area is flagged when all three hold:
 
 The percentage and coverage thresholds are provisional and will be calibrated; the absolute-area threshold reflects the current specification.
 
+Each segment is also classed as **high** or **low density** from its number of buildings per km² of segment area: high when its density is at or above a threshold, low otherwise. By default the threshold is the median density of the city's segments that contain buildings, so the split is relative to each city; a fixed value can be set with `--density-threshold`. The `review` column combines the two results: **True High Density** or **True Low Density** for flagged segments, and **False** otherwise.
+
 ### Outputs
 
-Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segment geometries with `baseline_epoch`, `baseline_year`, `building_count`, `current_settled_m2`, `baseline_settled_m2`, `change_pct`, `change_abs_m2`, the `outdated` flag, and the three thresholds used. Intermediate results are kept in `<data-root>/<city>/sources/`:
+Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segment geometries with `baseline_epoch`, `baseline_year`, `building_count`, `current_settled_m2`, `baseline_settled_m2`, `change_pct`, `change_abs_m2`, the `outdated` flag, `building_density_per_km2`, `density_class`, `review`, and the thresholds used. Intermediate results are kept in `<data-root>/<city>/sources/`:
 
 - `wsf/`: the clipped, reprojected WSF Tracker raster
 - `segments/`: segments with baseline, then with settled-area statistics, at each stage
