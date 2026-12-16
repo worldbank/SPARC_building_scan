@@ -241,3 +241,23 @@ Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segm
 
 - `wsf/`: the clipped, reprojected WSF Tracker raster
 - `segments/`: segments with baseline, then with settled-area statistics, at each stage
+
+### Shared building layer
+
+The last stage (`4_export_buildings.py`) writes the building footprints meant for external users to `<data-root>/<city>/outputs/building_footprints.gpkg`: one layer, `buildings`, in WGS84 (EPSG:4326), with a curated set of columns. Model internals (embeddings, outlier scores, neighbour statistics, per-source raster values) are left out; the full attribute set remains in `best_available_footprints_cleaned.gpkg`.
+
+| Column | Description |
+|---|---|
+| `building_id` | Building identifier (unique within a run) |
+| `source`, `source_id`, `license` | Dataset the geometry comes from (OpenStreetMap, Google Open Buildings, Microsoft ML Buildings, 3D-GloBFP), its original feature ID, and its license |
+| `footprint_date`, `footprint_date_basis` | Footprint date and what it means: last OSM edit, 3D-GloBFP 2020 vintage, or unknown |
+| `area_m2`, `geometry_confidence` | Footprint area and geometry confidence (1.4) |
+| `height_m`, `height_source`, `height_confidence` | Best available height, its source and confidence (1.4) |
+| `review_required` | Low geometry confidence, or height sources disagreeing by more than 5 m |
+| `google_building_presence` | Google 2.5D building presence, maximum over the footprint |
+| `dw_top_class`, `dw_built_probability` | Dynamic World dominant class and "built" probability |
+| `embedding_outlier` | Clear AlphaEarth embedding outlier (score ≥ 0.025) |
+| `corroborated_3dglobfp` | Overlapped by an independent 3D-GloBFP footprint |
+| `building_evidence` | Supporting signals present: `google_presence` (presence ≥ 0.5), `dw_built` (top class built, probability ≥ 0.3), `3dglobfp` (corroborated), `osm_recent` (OSM dated after 2023-06-30). Empty when the footprint was kept only because no cleaning rule matched |
+| `wsf_year`, `wsf_method` | Year the location was first detected as built-up by WSF, and how it was assigned (3.2) |
+| `segment_id` | Segment the building falls in (links to `outdated_segments.gpkg`) |

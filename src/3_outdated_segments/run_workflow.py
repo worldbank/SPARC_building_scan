@@ -70,6 +70,11 @@ def main() -> None:
         command.append("--force")
     run_step(command)
 
+    command = [sys.executable, str(SCRIPTS / "4_export_buildings.py"), "--city", args.city, "--data-root", str(data_root)]
+    if args.force:
+        command.append("--force")
+    run_step(command)
+
     print(f"\n--- run_workflow.py: finished ---\nFinished: {data_root / args.city / 'outputs' / 'outdated_segments.gpkg'}")
 
 
