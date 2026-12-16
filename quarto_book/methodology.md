@@ -149,7 +149,7 @@ Google Open Buildings 2.5D building presence is not recomputed here: the cleanin
 
 ### 2.2. Detect embedding outliers
 
-Footprints whose embeddings differ markedly from the rest of the city are likely to be something other than a building (e.g., vegetation, bare ground, or water). We standardize the 64 embedding bands and fit an Isolation Forest (**300** estimators, contamination rate of **0.05**), which labels the most anomalous 5% of footprints in each city as candidate outliers. These candidates are then narrowed by the conditions in 2.3.
+Footprints whose embeddings differ markedly from the rest of the city are likely to be something other than a building (e.g., vegetation, bare ground, or water). We standardize the 64 embedding bands and fit an Isolation Forest (**300** estimators, contamination rate of **0.05**), which labels the most anomalous 5% of footprints in each city as candidate outliers. Footprints are fitted in a fixed order (by source feature ID), so the same data always gives the same outliers. These candidates are then narrowed by the conditions in 2.3.
 
 ### 2.3. Drop false positives
 
@@ -157,7 +157,7 @@ Both conditions and the date safeguard use a single reference date: **2023-06-30
 
 A footprint is removed when either of two conditions holds:
 
-- **Embedding evidence:** the footprint is an embedding outlier, its top Dynamic World class is not built (or is built with a probability below **0.3**), its Google 2.5D building presence is below **0.5** (or unavailable), and its geometry confidence is not high.
+- **Embedding evidence:** the footprint is a clear embedding outlier (Isolation Forest score ≥ **0.025**; footprints just past the 5% cut change between runs, so they are not used), its top Dynamic World class is not built (or is built with a probability below **0.3**), its Google 2.5D building presence is below **0.5** (or unavailable), and its geometry confidence is not high.
 - **Presence evidence:** its Google 2.5D building presence (maximum over the footprint) is **≤ 0.1**, and its footprint date is on or before **2023-06-30** or it has no date. Undated footprints are the machine-learning footprints Overture takes from Google and Microsoft. Footprints with no Google 2.5D coverage are not tested.
 
 Two safeguards override both conditions. A footprint is always kept if:
