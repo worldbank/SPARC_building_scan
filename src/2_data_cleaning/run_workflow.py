@@ -4,45 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from city_workspace import LOG_FILENAME, add_data_root_arg, enable_logging, resolve_data_root  # noqa: E402
+from city_workspace import LOG_FILENAME, add_data_root_arg, enable_logging, resolve_data_root, run_step, slugify  # noqa: E402
 
 
 SCRIPTS = Path(__file__).resolve().parent
-WORKFLOW = SCRIPTS.parent
-
-
-def display_path(value: str) -> str:
-    try:
-        return f"./{Path(value).relative_to(WORKFLOW)}"
-    except ValueError:
-        return value
-
-
-def format_command(command: list[str]) -> str:
-    lines = [" ".join(display_path(token) for token in command[:2])]
-    index = 2
-    while index < len(command):
-        token = command[index]
-        has_value = index + 1 < len(command) and not command[index + 1].startswith("--")
-        if has_value:
-            lines.append(f"{token} {command[index + 1]}")
-            index += 2
-        else:
-            lines.append(token)
-            index += 1
-    return " \\\n    ".join(lines)
-
-
-def run(command: list[str]) -> None:
-    print(f"\nRunning:\n    {format_command(command)}", flush=True)
-    completed = subprocess.run(command, cwd=WORKFLOW)
-    if completed.returncode:
-        raise SystemExit(completed.returncode)
 
 
 def main() -> None:
@@ -55,6 +24,7 @@ def main() -> None:
     args = parser.parse_args()
 
     data_root = resolve_data_root(args.data_root)
+    args.city = slugify(args.city)
     enable_logging(data_root / args.city / LOG_FILENAME)
 
     if not args.skip_gee:
@@ -66,7 +36,7 @@ def main() -> None:
             command.extend(["--ee-project", args.ee_project])
         if args.force:
             command.append("--force")
-        run(command)
+        run_step(command)
 
     command = [
         sys.executable, str(SCRIPTS / "1_detect_outliers.py"), "--city", args.city,
@@ -74,7 +44,7 @@ def main() -> None:
     ]
     if args.force:
         command.append("--force")
-    run(command)
+    run_step(command)
 
     command = [
         sys.executable, str(SCRIPTS / "2_drop_false_positives.py"), "--city", args.city,
@@ -82,7 +52,7 @@ def main() -> None:
     ]
     if args.force:
         command.append("--force")
-    run(command)
+    run_step(command)
 
     command = [
         sys.executable, str(SCRIPTS / "3_finalize_buildings.py"), "--city", args.city,
@@ -90,7 +60,7 @@ def main() -> None:
     ]
     if args.force:
         command.append("--force")
-    run(command)
+    run_step(command)
 
     print(f"\n--- run_workflow.py: finished ---\nFinished: {data_root / args.city / 'outputs' / 'best_available_footprints_cleaned.gpkg'}")
 

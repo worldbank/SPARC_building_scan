@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import shapely
-import geopandas as gpd
 
 
 def resolve_overlaps_by_recency(

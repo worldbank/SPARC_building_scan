@@ -300,8 +300,15 @@ def main() -> None:
     if not args.skip_gba:
         result["gba_height"] = acquire_gba(city.city_dir, aoi_wgs84, args.force, data_root)
     manifest = city.sources_dir / "height_sources.json"
-    manifest.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({key: len(result[key]) for key in ("google_2_5d", "tempo", "gba_height")}, indent=2))
+    # Rewrite only when the sources changed (ignoring the timestamp), so an
+    # unchanged manifest does not make enrichment and step 2 look stale.
+    previous = json.loads(manifest.read_text()) if manifest.exists() else None
+    strip = lambda d: {k: v for k, v in d.items() if k != "created_at_utc"}  # noqa: E731
+    if previous is not None and strip(previous) == strip(result):
+        print(f"Unchanged: {manifest}")
+        return
+    manifest.write_text(json.dumps(result, indent=2) + "\n")
     print(f"Wrote: {manifest}")
 
 

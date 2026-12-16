@@ -35,7 +35,16 @@ def run(city, args) -> None:
     if not input_gpkg.exists():
         raise FileNotFoundError(f"{input_gpkg} not found. Run 2_compute_settled_change.py first.")
     output_gpkg = city.outputs_dir / "outdated_segments.gpkg"
-    if skip_existing(output_gpkg, args.force):
+    previous = gpd.read_file(output_gpkg, rows=1) if output_gpkg.exists() else None
+    same_thresholds = previous is not None and all(
+        column in previous and float(previous[column].iloc[0]) == float(value)
+        for column, value in [
+            ("change_pct_threshold", args.change_pct_threshold),
+            ("change_abs_m2_threshold", args.change_abs_m2_threshold),
+            ("min_building_count", args.min_building_count),
+        ]
+    )
+    if same_thresholds and skip_existing(output_gpkg, args.force, [input_gpkg]):
         return
 
     segments = gpd.read_file(input_gpkg, layer="segments_settled_area")
@@ -56,6 +65,10 @@ def run(city, args) -> None:
     exceeds_abs = has_baseline & (segments["change_abs_m2"] > args.change_abs_m2_threshold)
 
     segments["outdated"] = exceeds_pct & exceeds_abs & non_trivial_coverage
+    # Thresholds stored on every row, so the output documents how it was made.
+    segments["change_pct_threshold"] = args.change_pct_threshold
+    segments["change_abs_m2_threshold"] = args.change_abs_m2_threshold
+    segments["min_building_count"] = args.min_building_count
 
     print(f"Segments with a computable change: {has_baseline.sum():,} / {len(segments):,}")
     print(f"Segments meeting non-trivial coverage (>= {args.min_building_count} buildings): {non_trivial_coverage.sum():,}")

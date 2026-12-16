@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Prepare an arbitrary city AOI and optional reporting segments."""
+"""Prepare the workspace and analysis CRS for one city AOI."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -67,32 +68,6 @@ def prepare(args) -> Path:
         geometry=[aoi_wgs84], crs=4326,
     ).to_crs(analysis_crs)
     aoi_geometry = aoi_projected.geometry.iloc[0]
-
-    if args.segments:
-        segments = polygonal(
-            read_vector(Path(args.segments), args.segments_layer), "Segments"
-        ).to_crs(analysis_crs)
-        segments = segments.loc[segments.intersects(aoi_geometry)].copy()
-        segments.geometry = segments.geometry.intersection(aoi_geometry)
-        segments = segments.loc[
-            ~segments.geometry.is_empty
-            & np.isin(shapely.get_type_id(segments.geometry.to_numpy()), [3, 6])
-            & (shapely.area(segments.geometry.to_numpy()) > 0)
-        ].reset_index(drop=True)
-        if segments.empty:
-            raise ValueError("No segment polygon has positive-area overlap with the AOI")
-    else:
-        segments = gpd.GeoDataFrame(
-            {"segment_name": [args.city_name]}, geometry=[aoi_geometry], crs=analysis_crs
-        )
-    segments = segments.drop(columns=["ANALYSIS_ID", "SEGMENT_UID"], errors="ignore")
-    segments.insert(0, "ANALYSIS_ID", np.arange(1, len(segments) + 1, dtype="int32"))
-    segments["SEGMENT_UID"] = slug + "-" + segments.ANALYSIS_ID.astype(str)
-    segments["analysis_area_ha"] = shapely.area(segments.geometry.to_numpy()) / 10_000
-
-    aoi_projected.to_parquet(inputs / "aoi.parquet", index=False)
-    aoi_projected.to_crs(4326).to_file(inputs / "aoi.geojson", driver="GeoJSON")
-    segments.to_parquet(inputs / "segments.parquet", index=False)
     metadata = {
         "city_slug": slug,
         "city_name": args.city_name,
@@ -101,11 +76,19 @@ def prepare(args) -> Path:
         "analysis_crs": str(aoi_projected.crs),
         "aoi_area_km2": float(aoi_geometry.area / 1e6),
         "bbox_wgs84": list(map(float, aoi_projected.to_crs(4326).total_bounds)),
-        "segments": int(len(segments)),
         "aoi_source": str(Path(args.aoi).resolve()),
-        "segments_source": str(Path(args.segments).resolve()) if args.segments else None,
+        "aoi_wkb_sha256": hashlib.sha256(aoi_geometry.wkb).hexdigest(),
     }
     path = inputs / "metadata.json"
+    aoi_path = inputs / "aoi.parquet"
+    existing = json.loads(path.read_text()) if path.exists() else None
+    if existing == metadata and aoi_path.exists():
+        # Leave the files (and their timestamps) untouched so downstream stages
+        # do not treat their outputs as stale.
+        print(f"AOI unchanged; keeping {path}")
+        return path
+    aoi_projected.to_parquet(aoi_path, index=False)
+    aoi_projected.to_crs(4326).to_file(inputs / "aoi.geojson", driver="GeoJSON")
     path.write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata, indent=2))
     return path
@@ -118,8 +101,6 @@ def main() -> None:
     parser.add_argument("--city-slug")
     parser.add_argument("--aoi", required=True)
     parser.add_argument("--aoi-layer")
-    parser.add_argument("--segments")
-    parser.add_argument("--segments-layer")
     parser.add_argument("--analysis-crs", help="Projected CRS, for example EPSG:32636")
     add_data_root_arg(parser)
     prepare(parser.parse_args())

@@ -18,14 +18,31 @@ import shapely
 from affine import Affine
 from pyproj import Transformer
 from rasterio.enums import Resampling
+from rasterio.features import geometry_mask
 from rasterio.windows import Window, from_bounds
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root  # noqa: E402
+from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing, write_gpkg  # noqa: E402
+from build_integrated_footprints import (  # noqa: E402
+    VALID_MAX_HEIGHT_M, VALID_MIN_HEIGHT_M, VECTOR_HEIGHT_SOURCES, compute_best_height,
+    review_flag, valid_height,
+)
 
 
-VALID_MIN_HEIGHT_M = 0.5
-VALID_MAX_HEIGHT_M = 100.0
+RASTER_HEIGHT_SOURCES = [
+    ("Google_2.5D_2023", "height_google_2_5d_m", "low"),
+    ("GBA.Height", "height_gba_m", "low"),
+    ("TEMPO_2023Q4", "height_tempo_m", "low"),
+]
+GOOGLE_PRESENCE_BAND = 3
+PRESENCE_CHUNK_M = 500.0  # buildings are processed in ~500 m blocks, one raster read per block
+GDAL_ENV = dict(
+    GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+    CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.TIF",
+    GDAL_HTTP_MULTIPLEX="YES",
+    GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
+    GDAL_CACHEMAX=512,
+)
 
 
 def cloud_url(uri: str) -> str:
@@ -73,13 +90,7 @@ def sample_sources(
     source_x, source_y = point_coordinates(data)
     totals = [np.zeros(len(data), dtype="float64") for _ in bands]
     counts = np.zeros(len(data), dtype="uint16")
-    with rasterio.Env(
-        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-        CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.TIF",
-        GDAL_HTTP_MULTIPLEX="YES",
-        GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
-        GDAL_CACHEMAX=512,
-    ):
+    with rasterio.Env(**GDAL_ENV):
         for path in paths:
             with rasterio.open(path) as src:
                 transformer = Transformer.from_crs(data.crs, src.crs, always_xy=True)
@@ -138,57 +149,99 @@ def sample_sources(
     return outputs, counts
 
 
-def valid_height(values: np.ndarray) -> np.ndarray:
-    return np.isfinite(values) & (values >= VALID_MIN_HEIGHT_M) & (values <= VALID_MAX_HEIGHT_M)
+def polygon_max(paths: list[str], data: gpd.GeoDataFrame, band: int) -> np.ndarray:
+    """Maximum of `band` over each footprint, at the raster's native resolution.
+
+    A pixel counts when its centre falls inside the footprint (the same rule as
+    Earth Engine's reduceRegions); a footprint containing no pixel centre falls
+    back to every pixel it touches. Where several rasters cover a footprint the
+    overall maximum is kept. NaN where no raster covers the footprint.
+    """
+    result = np.full(len(data), np.nan)
+    with rasterio.Env(**GDAL_ENV):
+        for path in paths:
+            with rasterio.open(path) as src:
+                geoms = data.geometry.to_crs(src.crs).to_numpy()
+                bounds = shapely.bounds(geoms)
+                b = src.bounds
+                inside = np.flatnonzero(
+                    (bounds[:, 2] > b.left) & (bounds[:, 0] < b.right)
+                    & (bounds[:, 3] > b.bottom) & (bounds[:, 1] < b.top)
+                )
+                if not len(inside):
+                    continue
+                keys = pd.DataFrame({
+                    "i": inside,
+                    "cx": np.floor(bounds[inside, 0] / PRESENCE_CHUNK_M),
+                    "cy": np.floor(bounds[inside, 1] / PRESENCE_CHUNK_M),
+                })
+                for _, group in keys.groupby(["cx", "cy"]):
+                    idx = group.i.to_numpy()
+                    gb = bounds[idx]
+                    raw = from_bounds(
+                        max(gb[:, 0].min(), b.left), max(gb[:, 1].min(), b.bottom),
+                        min(gb[:, 2].max(), b.right), min(gb[:, 3].max(), b.top),
+                        src.transform,
+                    )
+                    col0, row0 = max(0, math.floor(raw.col_off)), max(0, math.floor(raw.row_off))
+                    col1 = min(src.width, math.ceil(raw.col_off + raw.width))
+                    row1 = min(src.height, math.ceil(raw.row_off + raw.height))
+                    if col1 <= col0 or row1 <= row0:
+                        continue
+                    window = Window(col0, row0, col1 - col0, row1 - row0)
+                    array = src.read(band, window=window, masked=True)
+                    if array.size == 0 or np.ma.getmaskarray(array).all():
+                        continue
+                    values = array.filled(np.nan).astype("float64")
+                    transform = src.window_transform(window)
+                    inverse = ~transform
+                    for i, (x0, y0, x1, y1) in zip(idx, gb):
+                        cols, rows = inverse * (np.array([x0, x1]), np.array([y1, y0]))
+                        r0, r1 = max(int(np.floor(rows.min())), 0), min(int(np.ceil(rows.max())), values.shape[0])
+                        c0, c1 = max(int(np.floor(cols.min())), 0), min(int(np.ceil(cols.max())), values.shape[1])
+                        if r0 >= r1 or c0 >= c1:
+                            continue
+                        sub = values[r0:r1, c0:c1]
+                        sub_transform = transform * Affine.translation(c0, r0)
+                        for all_touched in (False, True):
+                            hit = ~geometry_mask([geoms[i]], sub.shape, sub_transform, all_touched=all_touched)
+                            picked = sub[hit]
+                            picked = picked[np.isfinite(picked)]
+                            if picked.size:
+                                result[i] = np.fmax(result[i], picked.max())
+                                break
+    return result
 
 
 def recompute_height_attributes(data: gpd.GeoDataFrame) -> None:
-    candidates = [
-        ("native_geometry", "native_height_m", "high"),
-        ("OSM_levels_x_3m", "height_floors_estimate_m", "medium"),
-        ("3D-GloBFP_vector", "height_globfp_vector_m", "medium"),
-        ("Google_2.5D_2023", "height_google_2_5d_m", "low"),
-        ("GBA.Height", "height_gba_m", "low"),
-        ("TEMPO_2023Q4", "height_tempo_m", "low"),
-    ]
-    arrays = []
-    best = np.full(len(data), np.nan)
-    source = np.full(len(data), None, dtype=object)
-    confidence = np.full(len(data), None, dtype=object)
-    for source_name, column, source_confidence in candidates:
-        values = pd.to_numeric(data.get(column), errors="coerce").to_numpy(dtype="float64")
-        valid = valid_height(values)
-        arrays.append(np.where(valid, values, np.nan))
-        take = np.isnan(best) & valid
-        best[take] = values[take]
-        source[take] = source_name
-        confidence[take] = source_confidence
-    stack = np.vstack(arrays)
-    count = np.isfinite(stack).sum(axis=0)
-    minimum = np.min(np.where(np.isfinite(stack), stack, np.inf), axis=0)
-    maximum = np.max(np.where(np.isfinite(stack), stack, -np.inf), axis=0)
-    value_range = maximum - minimum
-    value_range[count < 2] = np.nan
-    data["height_best_m"] = best
-    data["height_source"] = source
-    data["height_source_count"] = count.astype("int16")
-    data["height_range_m"] = value_range
-    data["height_confidence"] = confidence
-    data["review_required"] = (
-        data.geometry_confidence.eq("low") | ((count >= 2) & (value_range > 5))
-    )
+    compute_best_height(data, VECTOR_HEIGHT_SOURCES + RASTER_HEIGHT_SOURCES)
+    review_flag(data)
 
 
-def enrich(city: str, data_root: Path, google_presence: float, tempo_density: float) -> Path:
+def enrich(
+    city: str, data_root: Path, google_presence: float, tempo_density: float, force: bool = False
+) -> Path:
     paths = load_city(city, data_root)
     enable_logging(paths.log_path)
     output = paths.outputs_dir
     parquet_path = output / "best_available_footprints.parquet"
     manifest_path = paths.sources_dir / "height_sources.json"
+    metadata_path = output / "height_enrichment_metadata.json"
     if not parquet_path.exists():
         raise FileNotFoundError(f"Build integrated footprints first: {parquet_path}")
     if not manifest_path.exists():
         raise FileNotFoundError(f"Acquire raster height sources first: {manifest_path}")
+    # Fresh = written after the latest footprint build and source acquisition,
+    # with the same thresholds.
+    previous = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+    same_thresholds = (
+        previous.get("google_2_5d", {}).get("presence_threshold") == google_presence
+        and previous.get("tempo", {}).get("density_threshold") == tempo_density
+    )
+    if same_thresholds and skip_existing(
+        metadata_path, force, [output / "footprint_lineage.parquet", manifest_path]
+    ):
+        return parquet_path
     data = gpd.read_parquet(parquet_path)
     manifest = json.loads(manifest_path.read_text())
 
@@ -198,9 +251,12 @@ def enrich(city: str, data_root: Path, google_presence: float, tempo_density: fl
 
     google_urls = google_cogs(manifest.get("google_2_5d", []), tuple(data.total_bounds))
     if google_urls:
-        (google_height, google_presence_values), google_samples = sample_sources(
-            google_urls, data, (2, 3), downsample=8
-        )
+        # Height: value at the footprint's interior point, read at the 4 m
+        # effective scale. Presence: maximum over the whole footprint at the
+        # native 0.5 m grid -- the single presence definition used downstream
+        # (height gating here, false-positive Rule B in step 2).
+        (google_height,), google_samples = sample_sources(google_urls, data, (2,), downsample=8)
+        google_presence_values = polygon_max(google_urls, data, GOOGLE_PRESENCE_BAND)
         google_valid = valid_height(google_height) & (google_presence_values >= google_presence)
         google_height[~google_valid] = np.nan
     else:
@@ -243,10 +299,7 @@ def enrich(city: str, data_root: Path, google_presence: float, tempo_density: fl
     recompute_height_attributes(data)
 
     data.to_parquet(parquet_path, index=False)
-    gpkg = data.copy()
-    for column in gpkg.select_dtypes(include=["datetimetz"]).columns:
-        gpkg[column] = gpkg[column].astype("string")
-    gpkg.to_file(output / "best_available_footprints.gpkg", layer="buildings", driver="GPKG")
+    write_gpkg(data, output / "best_available_footprints.gpkg", "buildings")
 
     summary_path = output / "summary.json"
     summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}
@@ -254,7 +307,7 @@ def enrich(city: str, data_root: Path, google_presence: float, tempo_density: fl
         "height_available": int(data.height_best_m.notna().sum()),
         "review_required": int(data.review_required.sum()),
         "height_raster_enrichment": {
-            "assignment": "raster value at footprint point-on-surface",
+            "assignment": "heights at footprint point-on-surface; Google presence = max over footprint at 0.5 m",
             "google_2_5d_2023_buildings": int(np.isfinite(google_height).sum()),
             "tempo_2023q4_buildings": int(np.isfinite(tempo_height).sum()),
             "gba_height_buildings": int(np.isfinite(gba_height).sum()),
@@ -266,12 +319,15 @@ def enrich(city: str, data_root: Path, google_presence: float, tempo_density: fl
     metadata = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "assignment_method": (
-            "Point-on-surface sampling; Google storage rasters read at their 4 m "
-            "effective scale; overlapping raster samples averaged"
+            "Heights: point-on-surface sampling (Google read at its 4 m effective "
+            "scale; overlapping raster samples averaged). Google building presence: "
+            "maximum over the footprint at the native 0.5 m grid (pixel centres inside "
+            "the footprint, all touched pixels if none), maximum across overlapping tiles"
         ),
         "valid_height_range_m": [VALID_MIN_HEIGHT_M, VALID_MAX_HEIGHT_M],
         "google_2_5d": {
-            "vintage": "2023-06-30", "height_band": 2, "presence_band": 3,
+            "vintage": "2023-06-30", "height_band": 2, "presence_band": GOOGLE_PRESENCE_BAND,
+            "presence_statistic": "max over footprint, native 0.5 m",
             "presence_threshold": google_presence, "cogs_opened": len(google_urls),
         },
         "tempo": {
@@ -281,15 +337,14 @@ def enrich(city: str, data_root: Path, google_presence: float, tempo_density: fl
         },
         "gba_height": {"height_band": 1, "local_tiles": len(gba_paths)},
         "best_height_priority": [
-            "native_geometry", "OSM_levels_x_3m", "3D-GloBFP_vector",
-            "Google_2.5D_2023", "GBA.Height", "TEMPO_2023Q4",
+            name for name, _, _ in VECTOR_HEIGHT_SOURCES + RASTER_HEIGHT_SOURCES
         ],
         "interpretation": (
-            "Raster values describe the cell containing the footprint interior point; "
+            "Raster heights describe the cell containing the footprint interior point; "
             "they are not independent per-building measurements."
         ),
     }
-    (output / "height_enrichment_metadata.json").write_text(
+    metadata_path.write_text(
         json.dumps(metadata, indent=2) + "\n"
     )
     print(json.dumps(summary.get("height_raster_enrichment", {}), indent=2))
@@ -307,6 +362,7 @@ def main() -> None:
         "--tempo-density-threshold", type=float, default=0.001,
         help="Minimum TEMPO building-density value required for its height",
     )
+    parser.add_argument("--force", action="store_true")
     add_data_root_arg(parser)
     args = parser.parse_args()
     if not 0 <= args.google_presence_threshold <= 1:
@@ -315,7 +371,8 @@ def main() -> None:
         raise ValueError("TEMPO density threshold must be between 0 and 1")
     data_root = resolve_data_root(args.data_root)
     path = enrich(
-        args.city, data_root, args.google_presence_threshold, args.tempo_density_threshold
+        args.city, data_root, args.google_presence_threshold, args.tempo_density_threshold,
+        args.force,
     )
     print(f"Updated: {path}")
 

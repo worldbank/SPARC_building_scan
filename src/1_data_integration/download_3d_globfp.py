@@ -135,8 +135,13 @@ def main() -> None:
             print(f"[{number}/{len(selected)}] {record['filename']}", flush=True)
 
     manifest = source_root / "globfp_tiles.json"
-    manifest.write_text(json.dumps(selected, indent=2) + "\n")
-    print(f"Wrote: {manifest}")
+    text = json.dumps(selected, indent=2) + "\n"
+    # Rewrite only on change, so an unchanged tile set leaves downstream outputs fresh.
+    if not manifest.exists() or manifest.read_text() != text:
+        manifest.write_text(text)
+        print(f"Wrote: {manifest}")
+    else:
+        print(f"Unchanged: {manifest}")
 
 
 if __name__ == "__main__":

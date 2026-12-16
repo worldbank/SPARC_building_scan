@@ -5,11 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
-
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl_best_available_footprints")
 
 import geopandas as gpd
 import matplotlib
@@ -19,7 +16,7 @@ import shapely
 from matplotlib import pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing  # noqa: E402
+from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing, write_gpkg  # noqa: E402
 from footprint_overlap_resolution import resolve_overlaps_by_recency  # noqa: E402
 
 
@@ -181,8 +178,8 @@ def globfp_candidates(data, slug: str) -> gpd.GeoDataFrame:
     # 3D-GloBFP has no per-feature dates, so every footprint is dated 2020-01-01
     # (its documented model vintage). It has the lowest source priority, so it
     # always loses to an overlapping Overture/OSM footprint and is kept only
-    # where no Overture footprint overlaps it by >= 20% of the smaller
-    # footprint (pure gap-fill).
+    # where no Overture footprint overlaps it by >= OVERLAP_SMALLER_FRACTION of
+    # the smaller footprint (pure gap-fill).
     result = gpd.GeoDataFrame({
         "integrated_id": [f"{slug}-GLO-{i:08d}" for i in range(1, len(data) + 1)],
         "geometry_source": "3D-GloBFP_gapfill",
@@ -209,8 +206,9 @@ def globfp_candidates(data, slug: str) -> gpd.GeoDataFrame:
 
 # --- Step 4: does an independent 3D-GloBFP footprint corroborate each surviving
 # feature? This is a CONFIDENCE signal only -- it never changes which geometry was
-# selected in step 3, and it uses its own (stricter) 35% threshold, not the 20%
-# OVERLAP_SMALLER_FRACTION used for conflict resolution. ---
+# selected in step 3, and it uses its own (stricter) 35% threshold, not the
+# OVERLAP_SMALLER_FRACTION used for conflict resolution. A 3D-GloBFP gap-fill
+# footprint is never counted as supporting itself. ---
 
 
 def globfp_support(integrated, globfp) -> tuple[np.ndarray, pd.DataFrame]:
@@ -231,8 +229,16 @@ def globfp_support(integrated, globfp) -> tuple[np.ndarray, pd.DataFrame]:
         integrated.area_m2.to_numpy()[left], globfp.area_m2.to_numpy()[right]
     )
     # Support threshold: >=1 m^2 AND >=35% of the smaller footprint (independent of
-    # the 20%/OVERLAP_SMALLER_FRACTION conflict threshold used in overlap resolution).
+    # the OVERLAP_SMALLER_FRACTION conflict threshold used in overlap resolution).
     keep = (intersection >= 1.0) & (intersection / np.maximum(smaller, 1e-9) >= 0.35)
+    # A gap-fill footprint IS a 3D-GloBFP polygon; matching it to itself is not
+    # independent corroboration.
+    own_polygon = (
+        integrated.geometry_source.to_numpy()[left] == "3D-GloBFP_gapfill"
+    ) & (
+        integrated.geometry_source_id.to_numpy()[left] == globfp.globfp_id.to_numpy()[right]
+    )
+    keep &= ~own_polygon
     supported[np.unique(left[keep])] = True
     return supported, pd.DataFrame({
         "integrated_index": left[keep], "globfp_index": right[keep],
@@ -273,61 +279,68 @@ def attach_globfp_height(integrated, globfp) -> None:
         integrated.loc[own, "globfp_height_id"] = own_ids.to_numpy()
 
 
-# --- Step 5: pre-raster height. height_best_m takes the first valid value in this
-# priority order: native Overture height, OSM floor count x 3m, 3D-GloBFP vector
-# height. enrich_raster_heights.py later extends this same priority list with
-# Google 2.5D / GBA.Height / TEMPO and recomputes these fields from scratch. ---
+# --- Step 5: best height. height_best_m takes the first valid value in priority
+# order. Before raster enrichment only the vector sources exist (native Overture
+# height, OSM floor count x 3m, 3D-GloBFP vector height); enrich_raster_heights.py
+# calls the same function with the raster sources appended. ---
+
+VALID_MIN_HEIGHT_M = 0.5
+VALID_MAX_HEIGHT_M = 100.0
+VECTOR_HEIGHT_SOURCES = [
+    # (height_source label, column, height_confidence)
+    ("native_geometry", "native_height_m", "high"),
+    ("OSM_levels_x_3m", "height_floors_estimate_m", "medium"),
+    ("3D-GloBFP_vector", "height_globfp_vector_m", "medium"),
+]
 
 
-def height_attributes(data) -> None:
-    direct = pd.to_numeric(data.native_height_m, errors="coerce").to_numpy(dtype="float64")
+def valid_height(values: np.ndarray) -> np.ndarray:
+    return np.isfinite(values) & (values >= VALID_MIN_HEIGHT_M) & (values <= VALID_MAX_HEIGHT_M)
+
+
+def floor_height_estimate(data) -> None:
     floors = pd.to_numeric(data.native_floors, errors="coerce").to_numpy(dtype="float64")
-    floor_height = np.where((floors > 0) & (floors <= 40), floors * 3.0, np.nan)  # cap: implausible floor counts are ignored
-    globfp = pd.to_numeric(data.height_globfp_vector_m, errors="coerce").to_numpy(dtype="float64")
-    data["height_floors_estimate_m"] = floor_height
+    # Implausible floor counts (<= 0 or > 40) are ignored.
+    data["height_floors_estimate_m"] = np.where((floors > 0) & (floors <= 40), floors * 3.0, np.nan)
+
+
+def compute_best_height(data, sources=VECTOR_HEIGHT_SOURCES) -> None:
+    """Set height_best_m/source/confidence (first valid source in `sources`
+    order) plus height_source_count and height_range_m across valid sources."""
     best = np.full(len(data), np.nan)
     source = np.full(len(data), None, dtype=object)
+    confidence = np.full(len(data), None, dtype=object)
     stack = []
-    for name, values in [
-        ("native_geometry", direct),       # priority 1: Overture's own height attribute
-        ("OSM_levels_x_3m", floor_height),  # priority 2: OSM num_floors * 3m
-        ("3D-GloBFP_vector", globfp),       # priority 3: 3D-GloBFP's vector height
-    ]:
-        valid = np.isfinite(values) & (values >= 0.5) & (values <= 100)  # plausible-building-height bounds
+    for name, column, source_confidence in sources:
+        if column in data:
+            values = pd.to_numeric(data[column], errors="coerce").to_numpy(dtype="float64")
+        else:
+            values = np.full(len(data), np.nan)
+        valid = valid_height(values)
         stack.append(np.where(valid, values, np.nan))
         take = np.isnan(best) & valid
-        best[take], source[take] = values[take], name
-    values = np.vstack(stack)
-    valid_count = np.isfinite(values).sum(axis=0)
-    empty = valid_count == 0
-    values[:, empty] = 0
-    value_range = np.nanmax(values, axis=0) - np.nanmin(values, axis=0)
-    value_range[valid_count < 2] = np.nan
+        best[take], source[take], confidence[take] = values[take], name, source_confidence
+    stack = np.vstack(stack)
+    count = np.isfinite(stack).sum(axis=0)
+    value_range = (
+        np.max(np.where(np.isfinite(stack), stack, -np.inf), axis=0)
+        - np.min(np.where(np.isfinite(stack), stack, np.inf), axis=0)
+    )
+    value_range[count < 2] = np.nan
     data["height_best_m"] = best
     data["height_source"] = source
-    data["height_source_count"] = valid_count.astype("int16")
+    data["height_source_count"] = count.astype("int16")
     data["height_range_m"] = value_range
-    data["height_confidence"] = np.where(
-        pd.Series(source).eq("native_geometry"), "high",
-        np.where(pd.Series(source).notna(), "medium", None),
-    )
+    data["height_confidence"] = confidence
 
 
-def assign_segments(data, segments) -> None:
-    # Attaches reporting-segment identifiers (ANALYSIS_ID/SEGMENT_UID) by point-on-
-    # surface, for attribution/summaries only -- segments never affect which
-    # geometry gets selected.
-    points = gpd.GeoDataFrame(
-        {"row_index": np.arange(len(data), dtype="int64")},
-        geometry=shapely.point_on_surface(data.geometry.to_numpy()), crs=data.crs,
-    )
-    joined = gpd.sjoin(
-        points, segments[["ANALYSIS_ID", "SEGMENT_UID", "geometry"]],
-        how="left", predicate="within",
-    ).sort_index()
-    joined = joined.loc[~joined.index.duplicated(keep="first")].set_index("row_index")
-    data["ANALYSIS_ID"] = joined.ANALYSIS_ID.reindex(range(len(data))).to_numpy()
-    data["SEGMENT_UID"] = joined.SEGMENT_UID.reindex(range(len(data))).to_numpy()
+def review_flag(data) -> None:
+    """Review when geometry confidence is low, or two-plus independent height
+    estimates disagree by more than 5 m."""
+    data["review_required"] = (
+        data.geometry_confidence.eq("low")
+        | ((data.height_source_count >= 2) & (data.height_range_m > 5))
+    ).to_numpy(dtype=bool)
 
 
 # --- Step 6: geometry_confidence/selection_reason/review_required -- a plain-
@@ -361,12 +374,7 @@ def confidence_attributes(data) -> None:
         "OSM_selected_3D_supported", "OSM_selected_multiple_versions",
         "OSM_selected", "Overture_selected_3D_supported", "Overture_selected",
     ], default="3D-GloBFP_selected")
-    # Flag for manual review: low-confidence geometry, OR two-plus independent
-    # height estimates that disagree by more than 5 m.
-    data["review_required"] = (
-        data.geometry_confidence.eq("low")
-        | ((data.height_source_count >= 2) & (data.height_range_m > 5))
-    )
+    review_flag(data)
 
 
 # --- Step 7: audit trail. One row per surviving feature (role=selected_geometry)
@@ -441,12 +449,19 @@ def build(city: str, data_root: Path, force: bool = False) -> None:
     output = paths.outputs_dir
     output.mkdir(parents=True, exist_ok=True)
     parquet_path = output / "best_available_footprints.parquet"
-    if skip_existing(parquet_path, force):
+    # The parquet is later updated in place by enrich_raster_heights.py; the
+    # lineage file is this stage's own marker of when it last ran.
+    lineage_path = output / "footprint_lineage.parquet"
+    inputs = [
+        paths.inputs_dir / "aoi.parquet",
+        paths.sources_dir / "overture_buildings.parquet",
+        paths.sources_dir / "globfp_tiles.json",
+    ]
+    if parquet_path.exists() and skip_existing(lineage_path, force, inputs):
         return
     metadata = paths.metadata
     crs = metadata["analysis_crs"]
     aoi = gpd.read_parquet(paths.inputs_dir / "aoi.parquet").to_crs(crs).geometry.union_all()
-    segments = gpd.read_parquet(paths.inputs_dir / "segments.parquet").to_crs(crs)
 
     # Step 1: load + clean both raw sources independently.
     overture = load_overture(paths.city_dir, crs, aoi)
@@ -476,23 +491,22 @@ def build(city: str, data_root: Path, force: bool = False) -> None:
 
     # Step 5: pre-raster height (native > OSM floors > 3D-GloBFP vector).
     attach_globfp_height(integrated, globfp)
-    height_attributes(integrated)
+    floor_height_estimate(integrated)
+    compute_best_height(integrated)
 
     # Step 6: confidence/selection_reason/review_required.
     confidence_attributes(integrated)
 
-    # Reporting-segment assignment (doesn't affect selection or confidence).
-    assign_segments(integrated, segments)
-
     # Step 7: suppression audit trail.
     lineage = make_lineage(integrated, provisional, suppressed)
+    release_path = paths.sources_dir / "overture_release.json"
+    overture_release = (
+        json.loads(release_path.read_text()).get("release") if release_path.exists() else None
+    )
 
     integrated.to_parquet(parquet_path, index=False)
-    gpkg = integrated.copy()
-    for column in gpkg.select_dtypes(include=["datetimetz"]).columns:
-        gpkg[column] = gpkg[column].astype("string")
-    gpkg.to_file(output / "best_available_footprints.gpkg", layer="buildings", driver="GPKG")
-    lineage.to_parquet(output / "footprint_lineage.parquet", index=False)
+    write_gpkg(integrated, output / "best_available_footprints.gpkg", "buildings")
+    lineage.to_parquet(lineage_path, index=False)
     lineage.to_csv(output / "footprint_lineage.csv", index=False)
     overview(integrated, metadata["city_name"], output / "overview.png")
     summary = {
@@ -501,6 +515,7 @@ def build(city: str, data_root: Path, force: bool = False) -> None:
         "country": metadata["country"],
         "analysis_crs": crs,
         "aoi_area_km2": metadata["aoi_area_km2"],
+        "overture_release": overture_release,
         "input_overture": int(len(overture)),
         "input_3d_globfp": int(len(globfp)),
         "integrated_buildings": int(len(integrated)),
@@ -517,7 +532,6 @@ def build(city: str, data_root: Path, force: bool = False) -> None:
         "globfp_support_edges": int(len(support_edges)),
         "height_available": int(integrated.height_best_m.notna().sum()),
         "review_required": int(integrated.review_required.sum()),
-        "unassigned_segments": int(integrated.ANALYSIS_ID.isna().sum()),
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -16,10 +17,24 @@ from city_workspace import add_data_root_arg, enable_logging, load_city, resolve
 WORKFLOW = Path(__file__).resolve().parents[1]
 
 
+def find_cli() -> str | None:
+    """overturemaps on PATH, else next to this interpreter (.venv/bin on
+    Linux/macOS, .venv/Scripts on Windows), so an unactivated venv works."""
+    found = shutil.which("overturemaps")
+    if found:
+        return found
+    for name in ("overturemaps", "overturemaps.exe"):
+        candidate = Path(sys.executable).parent / name
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--city", required=True, help="Prepared city slug")
     parser.add_argument("--overture-cli", help="Path to the overturemaps executable")
+    parser.add_argument("--release", help="Overture release, e.g. 2026-11-18.0 (default: latest)")
     parser.add_argument("--force", action="store_true")
     add_data_root_arg(parser)
     args = parser.parse_args()
@@ -29,12 +44,14 @@ def main() -> None:
     enable_logging(city.log_path)
     output = city.sources_dir / "overture_buildings.parquet"
     output.parent.mkdir(parents=True, exist_ok=True)
-    if skip_existing(output, args.force):
+    release_path = city.sources_dir / "overture_release.json"
+    previous_release = (
+        json.loads(release_path.read_text()).get("release") if release_path.exists() else None
+    )
+    release_changed = bool(args.release) and args.release != previous_release
+    if not release_changed and skip_existing(output, args.force, [city.inputs_dir / "aoi.parquet"]):
         return
-    cli = args.overture_cli or shutil.which("overturemaps")
-    if not cli:
-        local_cli = WORKFLOW / ".venv/bin/overturemaps"
-        cli = str(local_cli) if local_cli.exists() else None
+    cli = args.overture_cli or find_cli()
     if not cli:
         raise FileNotFoundError(
             "The overturemaps executable was not found. Install requirements.txt "
@@ -49,14 +66,20 @@ def main() -> None:
         "--type", "building", "-o", str(partial),
         "--connect_timeout", "60", "--request_timeout", "600",
     ]
+    if args.release:
+        command.extend(["--release", args.release])
     completed = subprocess.run(command, cwd=WORKFLOW, timeout=7200)
     if completed.returncode:
         raise SystemExit(completed.returncode)
     partial.replace(output)
     partial_state = partial.with_suffix(partial.suffix + ".state")
+    release = args.release
     if partial_state.exists():
-        partial_state.replace(output.with_suffix(output.suffix + ".state"))
-    print(f"Downloaded: {output}")
+        state_path = output.with_suffix(output.suffix + ".state")
+        partial_state.replace(state_path)
+        release = release or json.loads(state_path.read_text()).get("last_release")
+    release_path.write_text(json.dumps({"release": release, "bbox_wgs84": bbox}, indent=2) + "\n")
+    print(f"Downloaded: {output} (Overture release {release})")
 
 
 if __name__ == "__main__":

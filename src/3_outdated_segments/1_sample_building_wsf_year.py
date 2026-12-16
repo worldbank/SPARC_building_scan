@@ -8,17 +8,16 @@ The per-building samples (segment_id, wsf_epoch, wsf_year) are written as a
 "buildings_wsf" layer in outputs/best_available_footprints_cleaned.gpkg,
 next to the cleaned "buildings" layer.
 
-Segments are a user-supplied external file (not necessarily tied to this
-city's own ANALYSIS_ID) -- e.g. a CIESIN City Segments Layer v2 export with a
-native ID_SEG field, or any polygon layer. If no obvious ID column is found,
-one is assigned.
+Segments are a user-supplied external file -- e.g. a CIESIN City Segments
+Layer v2 export with a native ID_SEG field, or any polygon layer. The internal
+integer segment_id comes from a numeric ID column when there is one; otherwise
+it is assigned, and a text ID column (e.g. an H3 index) is kept unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from datetime import date
 from pathlib import Path
 
 import geopandas as gpd
@@ -26,7 +25,6 @@ import numpy as np
 import pandas as pd
 import rasterio
 import shapely
-from dateutil.relativedelta import relativedelta
 from rasterio.features import rasterize
 from rasterio.windows import Window
 from rasterio.windows import transform as window_transform
@@ -35,17 +33,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing  # noqa: E402
 
 
-EPOCH_START = date(2016, 1, 1)  # epoch 1 lands on 2016-07-01 via +6 months
-EPOCH_MONTHS = 6
-SEGMENT_ID_CANDIDATES = ["ID_SEG", "segment_id", "SEGMENT_UID", "ANALYSIS_ID"]
+EPOCH1_YEAR = 2016.5  # epoch 1 = built-up by 2016-07-01; +0.5 year per epoch
+SEGMENT_ID_CANDIDATES = ["ID_SEG", "segment_id"]
 BUILDINGS_WSF_LAYER = "buildings_wsf"
 
 
 def epoch_to_year(epoch) -> float:
-    if epoch is None or (isinstance(epoch, float) and np.isnan(epoch)) or epoch <= 0:
+    """Decimal year of a (possibly fractional) WSF epoch: 1 -> 2016.5,
+    2 -> 2017.0, 14.25 -> 2023.125. NaN for missing or non-positive epochs."""
+    if epoch is None or pd.isna(epoch) or epoch <= 0:
         return np.nan
-    d = EPOCH_START + relativedelta(months=int(epoch) * EPOCH_MONTHS)
-    return d.year + (d.month - 1) / 12
+    return EPOCH1_YEAR + (float(epoch) - 1) / 2
 
 
 def _pixel_window(bounds, transform, shape, pad: float = 0.0) -> tuple[int, int, int, int]:
@@ -166,12 +164,23 @@ def load_segments(path: Path, layer: str | None, id_field: str | None, crs) -> t
 
     if id_field is None:
         id_field = next((c for c in SEGMENT_ID_CANDIDATES if c in segments.columns), None)
+    if id_field is not None:
+        if id_field not in segments.columns:
+            raise KeyError(f"Segment ID field {id_field!r} not in {path}")
+        numeric = pd.to_numeric(segments[id_field], errors="coerce")
+        if numeric.notna().sum() < segments[id_field].notna().sum():
+            # Text IDs (e.g. H3 indexes) are kept as an attribute; the integer
+            # segment_id used for rasterizing is assigned below.
+            print(f"Segment ID field {id_field!r} is not numeric; keeping it and assigning segment_id.")
+            segments = segments.dissolve(by=id_field, aggfunc="first", dropna=False).reset_index()
+            id_field = None
     if id_field is None:
         id_field = "segment_id"
+        segments = segments.drop(columns=[id_field], errors="ignore")
         segments[id_field] = np.arange(1, len(segments) + 1)
-        print(f"No ID column found; assigned sequential {id_field}.")
-    else:
-        print(f"Using segment ID field: {id_field}")
+        print(f"Assigned sequential {id_field}.")
+        return segments, id_field
+    print(f"Using segment ID field: {id_field}")
     segments[id_field] = pd.to_numeric(segments[id_field], errors="coerce").astype("Int64")
 
     # Features with no ID (e.g. outer coverage intentionally added to extend
@@ -197,13 +206,14 @@ def load_segments(path: Path, layer: str | None, id_field: str | None, crs) -> t
 def run(city, args) -> None:
     output_dir = city.sources_dir / "segments"
     output_gpkg = output_dir / f"{city.slug}_segments_baseline.gpkg"
-    if skip_existing(output_gpkg, args.force):
+    buildings_path = city.outputs_dir / "best_available_footprints_cleaned.gpkg"
+    wsf_path = city.sources_dir / "wsf" / f"{city.slug}_wsf.tif"
+    if skip_existing(output_gpkg, args.force, [buildings_path, wsf_path, Path(args.segments)]):
         return
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    buildings_path = city.outputs_dir / "best_available_footprints_cleaned.gpkg"
     if not buildings_path.exists():
-        raise FileNotFoundError(f"{buildings_path} not found. Run improving_overture's pipeline first.")
+        raise FileNotFoundError(f"{buildings_path} not found. Run step 2 (2_data_cleaning) first.")
     buildings = gpd.read_file(buildings_path, layer="buildings")
     print(f"Buildings loaded: {len(buildings):,}")
 
@@ -219,7 +229,6 @@ def run(city, args) -> None:
     joined = joined.sort_index().loc[~joined.index.duplicated(keep="first")]
     segment_id = joined.set_index("row")[id_field].reindex(range(len(buildings)))
 
-    wsf_path = city.sources_dir / "wsf" / f"{city.slug}_wsf.tif"
     if not wsf_path.exists():
         raise FileNotFoundError(f"{wsf_path} not found. Run 0_download_wsf.py first.")
     samples, method, dist = sample_wsf_epochs(buildings.geometry, wsf_path, args.max_distance)
@@ -248,10 +257,6 @@ def run(city, args) -> None:
     with_baseline = segments["baseline_epoch"].notna().sum()
     print(f"Segments with a usable baseline: {with_baseline:,} / {len(segments):,}")
 
-    segments = segments.rename(columns={id_field: "segment_id"})
-    segments.to_file(output_gpkg, layer="segments_baseline", driver="GPKG")
-    print(f"Saved: {output_gpkg}")
-
     buildings["segment_id"] = buildings_wsf["segment_id"].to_numpy()
     buildings["wsf_epoch"] = buildings_wsf["wsf_epoch"].to_numpy()
     buildings["wsf_year"] = buildings_wsf["wsf_year"].to_numpy()
@@ -259,6 +264,12 @@ def run(city, args) -> None:
     buildings["wsf_dist_m"] = buildings_wsf["wsf_dist_m"].to_numpy()
     buildings.to_file(buildings_path, layer=BUILDINGS_WSF_LAYER, driver="GPKG")
     print(f"Saved: {buildings_path} (layer: {BUILDINGS_WSF_LAYER})")
+
+    # Written after the buildings layer, so this stage's output stays newer
+    # than the (just modified) cleaned GeoPackage it reads.
+    segments = segments.rename(columns={id_field: "segment_id"})
+    segments.to_file(output_gpkg, layer="segments_baseline", driver="GPKG")
+    print(f"Saved: {output_gpkg}")
 
 
 def main() -> None:

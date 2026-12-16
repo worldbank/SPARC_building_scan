@@ -18,7 +18,7 @@ from sklearn.manifold import TSNE
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing  # noqa: E402
+from city_workspace import add_data_root_arg, enable_logging, load_city, resolve_data_root, skip_existing, write_gpkg  # noqa: E402
 
 
 ID_FIELD = "integrated_id"
@@ -142,7 +142,7 @@ def plot_tsne_by_anomaly(df: pd.DataFrame, output_dir: Path, slug: str) -> None:
 
 
 def plot_tsne_by_google25d(df: pd.DataFrame, output_dir: Path, slug: str) -> None:
-    confidence = pd.to_numeric(df["google25d_max_confidence"], errors="coerce")
+    confidence = pd.to_numeric(df["google_building_presence"], errors="coerce")
     bucket = pd.Series(np.select(
         [confidence.isna(), confidence < 0.1, confidence < 0.5],
         ["No data", "Low confidence (<0.1)", "Medium confidence (<0.5)"],
@@ -154,7 +154,7 @@ def plot_tsne_by_google25d(df: pd.DataFrame, output_dir: Path, slug: str) -> Non
         if mask.any():
             ax.scatter(df.loc[mask, "TSNE1"], df.loc[mask, "TSNE2"], s=15, alpha=0.6, label=value)
     ax.set_xlabel("t-SNE 1"); ax.set_ylabel("t-SNE 2")
-    ax.set_title("AlphaEarth t-SNE by Google Open Buildings 2.5D Confidence")
+    ax.set_title("AlphaEarth t-SNE by Google Open Buildings 2.5D Presence (footprint max)")
     ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left")
     plt.tight_layout()
     path = output_dir / f"tsne_by_google25d_{slug}.png"
@@ -186,7 +186,7 @@ def run(city, args) -> None:
         raise FileNotFoundError(f"{gee_gpkg} not found. Run 0_get_gee_data.py first.")
     output_dir = city.sources_dir / "gee" / "outlier_results"
     output_gpkg = output_dir / f"{city.slug}_buildings_if_tsne.gpkg"
-    if skip_existing(output_gpkg, args.force):
+    if skip_existing(output_gpkg, args.force, [gee_gpkg]):
         return
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -210,7 +210,7 @@ def run(city, args) -> None:
     analysis = analysis.merge(tsne_sample[[ID_FIELD, "TSNE1", "TSNE2"]], on=ID_FIELD, how="left")
 
     output = join_results(original, analysis)
-    output.to_file(output_gpkg, layer=f"{city.slug}_buildings_if_tsne", driver="GPKG")
+    write_gpkg(output, output_gpkg, f"{city.slug}_buildings_if_tsne")
     output_csv = output_dir / f"{city.slug}_buildings_isolation_forest_tsne.csv"
     analysis.to_csv(output_csv, index=False)
     print(f"GeoPackage saved: {output_gpkg}")

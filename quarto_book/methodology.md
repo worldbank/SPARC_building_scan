@@ -29,11 +29,13 @@ We sample three gridded height products to fill heights where no vector height i
 
 | Source | Vintage | Bands used | Access |
 |---|---|---|---|
-| Google Open Buildings 2.5D Temporal | 2023-06-30 | Band 2 height (m), band 3 building presence | Cloud-optimized GeoTIFFs (COGs), streamed |
+| Google Open Buildings 2.5D Temporal | 2023-06-30 | Band 2 height (m), band 3 building presence (0.5 m grid, 4 m effective resolution) | Cloud-optimized GeoTIFFs (COGs), streamed |
 | GBA.Height (Global Building Atlas) | — | Band 1 height (m), 3 m resolution | GeoTIFF tiles extracted from the official mediaTUM ZIP archives |
 | TEMPO | 2023 Q4 | Band 1 building density, band 2 normalized height (× 100 m) | COGs, streamed by default or optionally downloaded |
 
 The full workflow has four distinct steps: data integration, data cleaning, flagging urban areas for review, and height attribution. Preliminary heights are attached during data integration and refined in the height attribution step.
+
+Every stage reuses its existing output unless that output is older than one of its inputs (for example, after an upstream stage was rerun) or `--force` is given, so rerunning a step after changing an earlier one rebuilds what is out of date.
 
 ## 1) Data Integration
 
@@ -48,11 +50,11 @@ The integration step (`src/1_data_integration`) combines Overture Maps Buildings
 
 ### 1.1. Prepare inputs
 
-The user supplies a city name and an area of interest (AOI) polygon. The AOI is reprojected to a local UTM zone, which is used for all area and overlap calculations.
+The user supplies a city name and an area of interest (AOI) polygon. The AOI is reprojected to a local UTM zone, which is used for all area and overlap calculations. Reporting segments are not part of this step; they are supplied in step 3.
 
 ### 1.2. Download footprint sources
 
-- **Overture:** buildings within the AOI's bounding box are downloaded as GeoParquet using the `overturemaps` CLI.
+- **Overture:** buildings within the AOI's bounding box are downloaded as GeoParquet using the `overturemaps` CLI. The latest release is used unless one is given with `--overture-release`; the release actually used is recorded in `summary.json`. Pinning the release makes reruns reproducible, since Overture's content and metadata change between releases.
 - **3D-GloBFP:** the tile catalog is read from Figshare, every tile intersecting the AOI bounding box is downloaded, verified against its MD5 checksum, and extracted.
 
 ### 1.3. Clean and harmonize
@@ -68,7 +70,7 @@ Each source is cleaned independently:
 
 We pool the two sources and resolve conflicting footprints so each building is represented once.
 
-- **Conflict rule:** two footprints conflict when their intersection is at least **0.01 m²** *and* covers at least **20%** of the smaller footprint. Smaller overlaps are treated as boundary slivers, and both footprints are kept.
+- **Conflict rule:** two footprints conflict when their intersection is at least **0.01 m²** *and* covers at least **5%** of the smaller footprint. Smaller overlaps are treated as boundary slivers, and both footprints are kept.
 - **Ranking:** candidates are ranked by source priority (OpenStreetMap > Overture non-OSM > 3D-GloBFP), then by footprint date (most recent first), then by ID.
   - *Why source before date:* footprint dates are not comparable across sources. The 3D-GloBFP date is the dataset's 2020 vintage, not when each building was observed, and Overture's `update_time` records when a record was last edited or ingested, not when the building was captured. Within a source, dates are more consistent and break ties. OSM ranks above other Overture sources because human-digitized geometry is generally more accurate than machine-learning-derived footprints.
   - *Trade-off:* an outdated footprint from a higher-priority source (e.g., a demolished building still in OSM) is kept over a newer, lower-priority one. We leave such cases for later cleaning and review steps.
@@ -78,7 +80,7 @@ In practice, Overture geometry is kept wherever it exists, and 3D-GloBFP adds bu
 
 ### 1.4. Attribute the integrated footprints
 
-**3D-GloBFP support.** A footprint is *supported* when a 3D-GloBFP footprint overlaps it by at least 1 m² and 35% of the smaller footprint. This is an independent check that the building exists and does not affect which geometry is selected.
+**3D-GloBFP support.** A footprint is *supported* when a 3D-GloBFP footprint overlaps it by at least 1 m² and 35% of the smaller footprint. This is an independent check that the building exists and does not affect which geometry is selected. A footprint taken from 3D-GloBFP is never counted as supporting itself.
 
 **Preliminary height.** Each footprint takes the first valid value (0.5–100 m.) from the following, in priority order:
 
@@ -96,7 +98,9 @@ In practice, Overture geometry is kept wherever it exists, and 3D-GloBFP adds bu
 
 #### Raster height enrichment
 
-The raster height sources are located for the AOI. We then sample each footprint at its interior point. Where several rasters cover a point, valid values are averaged. Raster heights are only accepted when they fall within 0.5–100 m. Additionally, building presence must be ≥ 0.5 (for Google), and building density is ≥ 0.001 (for TEMPO).
+The raster height sources are located for the AOI. Heights are sampled at each footprint's interior point (Google at its 4 m effective resolution); where several rasters cover a point, valid values are averaged. Raster heights are only accepted when they fall within 0.5–100 m. Additionally, Google building presence must be ≥ 0.5, and TEMPO building density must be ≥ 0.001.
+
+**Google building presence** (`google_building_presence`) is the **maximum presence over the whole footprint**, read at the native 0.5 m grid: every pixel whose centre falls inside the footprint is considered (every pixel the footprint touches, if it contains no pixel centre), and the maximum is taken across overlapping tiles. This single value is used both to accept Google heights here and to screen false positives in step 2.
 
 The best height is then recomputed across all six sources, in order of priority:
 
@@ -117,7 +121,7 @@ Outputs are written to `<data-root>/<city>/outputs/`:
 
 - `best_available_footprints.parquet` / `.gpkg`: the integrated footprints with source, height, confidence, and review attributes
 - `footprint_lineage.parquet` / `.csv`: each selected footprint and the footprints it replaced
-- `summary.json`: input and output counts, source breakdown, and parameters used
+- `summary.json`: input and output counts, source breakdown, Overture release, and parameters used
 - `height_enrichment_metadata.json`: raster sources, bands, thresholds, and height priority order
 - `overview.png`: maps of the selected geometry source and best vector height
 
@@ -134,13 +138,14 @@ The cleaning step (`src/2_data_cleaning`) removes likely false positives from th
 
 ### 2.1. Attach remote-sensing evidence
 
-We start from all integrated footprints (≥ 4 m², from step 1) and use Google Earth Engine to summarize three raster datasets over each footprint:
+We start from all integrated footprints (≥ 4 m², from step 1) and use Google Earth Engine to summarize two raster datasets over each footprint:
 
 | Dataset | Year | Resolution | Footprint value |
 |---|---|---|---|
 | AlphaEarth satellite embeddings | 2025 | 10 m | Mean of each of the 64 embedding bands |
 | Dynamic World land cover | 2025 | 10 m | Class with the highest mean probability (annual mean, then footprint mean) and that probability |
-| Google Open Buildings 2.5D building presence | 2023 | 4 m | Maximum presence confidence (annual maximum, then footprint maximum) |
+
+Google Open Buildings 2.5D building presence is not recomputed here: the cleaning rules use `google_building_presence` from step 1 (maximum over the footprint at 0.5 m).
 
 ### 2.2. Detect embedding outliers
 
@@ -148,15 +153,19 @@ Footprints whose embeddings differ markedly from the rest of the city are likely
 
 ### 2.3. Drop false positives
 
+Both conditions and the date safeguard use a single reference date: **2023-06-30**, the date of the Google 2.5D image. A footprint mapped after it cannot be expected to appear in that image.
+
 A footprint is removed when either of two conditions holds:
 
 - **Embedding evidence:** the footprint is an embedding outlier, its top Dynamic World class is not built (or is built with a probability below **0.6**), and its geometry confidence is not high.
-- **Presence evidence:** its maximum Google 2.5D presence confidence is **≤ 0.1**, and its footprint date is before **2024**. Google 2.5D ends in 2023, so it cannot confirm buildings mapped afterward. Footprints with no date or no Google 2.5D coverage are not tested.
+- **Presence evidence:** its Google 2.5D building presence (maximum over the footprint) is **≤ 0.1**, and its footprint date is on or before **2023-06-30** or it has no date. Undated footprints are the machine-learning footprints Overture takes from Google and Microsoft. Footprints with no Google 2.5D coverage are not tested.
 
 Two safeguards override both conditions. A footprint is always kept if:
 
-- it comes from Overture and its footprint date is **2023 or later**, or
+- it is an OpenStreetMap footprint dated after **2023-06-30**, or
 - its top Dynamic World class is built with a probability of at least **0.6**.
+
+Only OSM dates are trusted for the safeguard: for other Overture sources, `update_time` records when a record was ingested, not when the building was captured, and it varies between Overture releases.
 
 ### 2.4. Compute neighbor statistics
 
@@ -183,13 +192,23 @@ The review step (`src/3_outdated_segments`) identifies urban areas (grouped bloc
 
 ### 3.1. Stream the WSF Tracker raster
 
-We use the World Settlement Footprint (WSF) Tracker, a global biannual record of built-up land cover since 2016. Each pixel's value is the earliest epoch at which it was detected as built-up: **0** means never detected; **1–20** index the half-year epochs from 2016-07-01 onward, six months apart. The clipped raster is reprojected to the analysis CRS so pixel counts translate directly to area.
+We use the World Settlement Footprint (WSF) Tracker, a global biannual record of built-up land cover since 2016 at 10 m resolution. Each pixel's value is the earliest epoch at which it was detected as built-up: **0** means never detected; **1** means built-up by 2016-07-01, and each later value adds six months (value *v* ↔ 2016-07-01 + (*v* − 1) × 6 months). Each six-monthly release adds one value (the July 2026 release has values 1–21).
+
+The provider keeps only the latest release, so the current one is looked up at run time from MindEarth's STAC catalog, and the release used is recorded next to the clipped raster (`wsf/<city>_wsf.json`). The clipped raster is reprojected to the analysis CRS (nearest neighbour) so pixel counts translate directly to area.
 
 [World Settlement Footprint Tracker. Streamed from `source.coop/mindearth/wsf`.]{.small .text-muted}
 
 ### 3.2. Establish each segment's baseline
 
-We define urban areas (group blocks) following research from CIESIN (Segments V2). For every footprint from step 2, we sample the WSF epoch at its interior point. Within each segment, the baseline is the **lower quartile** of the WSF epoch among its own buildings — the point below which the oldest quarter of the segment's *currently mapped* building stock sits. This is a per-segment reference point.
+We define urban areas (group blocks) following research from CIESIN (Segments V2); any polygon layer can be supplied with `--segments`. Buildings are assigned to the segment containing their interior point. Segment IDs are taken from a numeric `ID_SEG`/`segment_id` column (or `--segments-id-field`); text IDs such as H3 indexes are kept as attributes and an integer `segment_id` is assigned.
+
+For every footprint from step 2, we assign a WSF epoch:
+
+1. **Footprint:** the most common non-zero epoch among all WSF pixels the footprint touches (ties go to the earliest epoch).
+2. **Nearest:** if none of those pixels is built-up, the epoch of the nearest built-up pixel within **10 m** (`--max-distance`).
+3. **None:** otherwise, no epoch (0).
+
+The method used and the distance are recorded per building (`wsf_method`, `wsf_dist_m`) in the `buildings_wsf` layer of `best_available_footprints_cleaned.gpkg`. Within each segment, the baseline is the **lower quartile** of the WSF epoch among its own buildings with an epoch — the point below which the oldest quarter of the segment's *currently mapped* building stock sits. This is a per-segment reference point, reported as `baseline_epoch` and as a decimal year (`baseline_year`, e.g. epoch 1 = 2016.5).
 
 *Why lower quartile, and why epoch 1 dominates in practice:* epoch 1 covers everything built before monitoring began in mid-2016, regardless of whether that was 1990 or 2015. In the cities tested so far, every segment's buildings include enough pre-2016 development that the lower quartile lands on epoch 1. The growth comparison in 3.3 still varies meaningfully by segment even when the baseline epoch does not. Segments are also given a `building_count`, used as a coverage gate in 3.4.
 
@@ -216,7 +235,7 @@ The percentage and coverage thresholds are provisional and will be calibrated; t
 
 ### Outputs
 
-Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segment geometries with `baseline_epoch`, `baseline_year`, `building_count`, `current_settled_m2`, `baseline_settled_m2`, `change_pct`, `change_abs_m2`, and the `outdated` flag. Intermediate results are kept in `<data-root>/<city>/sources/`:
+Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segment geometries with `baseline_epoch`, `baseline_year`, `building_count`, `current_settled_m2`, `baseline_settled_m2`, `change_pct`, `change_abs_m2`, the `outdated` flag, and the three thresholds used. Intermediate results are kept in `<data-root>/<city>/sources/`:
 
 - `wsf/`: the clipped, reprojected WSF Tracker raster
 - `segments/`: segments with baseline, then with settled-area statistics, at each stage

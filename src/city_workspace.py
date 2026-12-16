@@ -9,7 +9,7 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 
@@ -100,8 +100,63 @@ def enable_logging(log_path: Path) -> None:
     sys.stderr = _Tee(sys.__stderr__, log_file)
 
 
-def skip_existing(path: Path, force: bool) -> bool:
-    if path.exists() and not force:
-        print(f"Existing: {path}")
-        return True
-    return False
+def skip_existing(path: Path, force: bool, inputs: list[Path] | tuple[Path, ...] = ()) -> bool:
+    """True when `path` can be reused: it exists, --force was not given, and it
+    is newer than every existing file in `inputs`. An output older than one of
+    its inputs is stale (an upstream stage was rerun) and is rebuilt."""
+    if force or not path.exists():
+        return False
+    output_time = path.stat().st_mtime
+    stale = [p for p in inputs if Path(p).exists() and Path(p).stat().st_mtime > output_time]
+    if stale:
+        print(f"Rebuilding {path.name}: input changed since it was written ({Path(stale[0]).name})")
+        return False
+    print(f"Existing: {path}")
+    return True
+
+
+def write_gpkg(data, path: Path, layer: str) -> None:
+    """Write a GeoDataFrame layer to GeoPackage, storing timezone-aware
+    datetimes as ISO strings (the GPKG driver cannot round-trip them)."""
+    out = data.copy()
+    for column in out.select_dtypes(include=["datetimetz"]).columns:
+        out[column] = out[column].astype("string")
+    out.to_file(path, layer=layer, driver="GPKG")
+
+
+# --- Orchestration helpers shared by each step's run_workflow.py ---
+
+_WORKFLOW_ROOT = Path(__file__).resolve().parent
+
+
+def _display_path(value: str) -> str:
+    try:
+        return f"./{Path(value).relative_to(_WORKFLOW_ROOT)}"
+    except ValueError:
+        return value
+
+
+def format_command(command: list[str]) -> str:
+    """Render a command as one flag (plus its value, if any) per line."""
+    lines = [" ".join(_display_path(token) for token in command[:2])]
+    index = 2
+    while index < len(command):
+        token = command[index]
+        has_value = index + 1 < len(command) and not command[index + 1].startswith("--")
+        if has_value:
+            lines.append(f"{token} {command[index + 1]}")
+            index += 2
+        else:
+            lines.append(token)
+            index += 1
+    return " \\\n    ".join(lines)
+
+
+def run_step(command: list[str]) -> None:
+    """Run one stage script from the workflow root; stop the workflow if it fails."""
+    import subprocess
+
+    print(f"\nRunning:\n    {format_command(command)}", flush=True)
+    completed = subprocess.run(command, cwd=_WORKFLOW_ROOT)
+    if completed.returncode:
+        raise SystemExit(completed.returncode)
