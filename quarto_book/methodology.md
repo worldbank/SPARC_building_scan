@@ -157,13 +157,13 @@ Both conditions and the date safeguard use a single reference date: **2023-06-30
 
 A footprint is removed when either of two conditions holds:
 
-- **Embedding evidence:** the footprint is an embedding outlier, its top Dynamic World class is not built (or is built with a probability below **0.6**), and its geometry confidence is not high.
+- **Embedding evidence:** the footprint is an embedding outlier, its top Dynamic World class is not built (or is built with a probability below **0.3**), its Google 2.5D building presence is below **0.5** (or unavailable), and its geometry confidence is not high.
 - **Presence evidence:** its Google 2.5D building presence (maximum over the footprint) is **≤ 0.1**, and its footprint date is on or before **2023-06-30** or it has no date. Undated footprints are the machine-learning footprints Overture takes from Google and Microsoft. Footprints with no Google 2.5D coverage are not tested.
 
 Two safeguards override both conditions. A footprint is always kept if:
 
 - it is an OpenStreetMap footprint dated after **2023-06-30**, or
-- its top Dynamic World class is built with a probability of at least **0.6**.
+- its top Dynamic World class is built with a probability of at least **0.3**. Dynamic World is a 10 m annual mean, so small buildings rarely reach high "built" probabilities.
 
 Only OSM dates are trusted for the safeguard: for other Overture sources, `update_time` records when a record was ingested, not when the building was captured, and it varies between Overture releases.
 

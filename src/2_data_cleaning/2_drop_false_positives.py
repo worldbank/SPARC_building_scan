@@ -3,10 +3,11 @@
 building footprints.
 
 A feature is dropped when it matches Rule A (AlphaEarth outlier with weak or
-non-built Dynamic World support and non-high geometry confidence) or Rule B (low
-Google 2.5D presence on a footprint that could have been seen by the Google
-2.5D image), unless it is protected: an OSM footprint dated after the Google
-2.5D image, or a footprint with strong Dynamic World "built" support.
+non-built Dynamic World support, no high Google 2.5D presence, and non-high
+geometry confidence) or Rule B (low Google 2.5D presence on a footprint that
+could have been seen by the Google 2.5D image), unless it is protected: an OSM
+footprint dated after the Google 2.5D image, or a footprint with strong Dynamic
+World "built" support.
 """
 
 from __future__ import annotations
@@ -26,8 +27,12 @@ from city_workspace import add_data_root_arg, enable_logging, load_city, resolve
 # reference date for both the recency safeguard and Rule B. A footprint mapped
 # after it cannot be expected to appear in that image.
 GOOGLE25D_DATE = pd.Timestamp("2023-06-30", tz="UTC")
-STRONG_BUILT_PROBABILITY = 0.60
-GOOGLE25D_LOW_PRESENCE = 0.10
+# Dynamic World "built" probability at/above which a footprint is protected; below
+# it, "built" support counts as weak in Rule A. Dynamic World is 10 m and an
+# annual mean, so small buildings rarely reach high "built" probabilities.
+STRONG_BUILT_PROBABILITY = 0.30
+GOOGLE25D_LOW_PRESENCE = 0.10  # Rule B: presence at/below this is "Google sees no building"
+GOOGLE25D_HIGH_PRESENCE = 0.50  # Rule A: presence at/above this supports the building (same cut as step 1 height gating)
 
 
 def apply_screening(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
@@ -47,9 +52,12 @@ def apply_screening(gdf: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDat
     strong_built = (dw_class == "built") & (dw_probability.fillna(0) >= STRONG_BUILT_PROBABILITY)
     protected = recent_osm | strong_built
 
-    # Rule A: AlphaEarth outlier + weak/non-built Dynamic World + non-high geometry confidence.
+    # Rule A: AlphaEarth outlier + weak/non-built Dynamic World + no high Google
+    # presence + non-high geometry confidence. A footprint with no Google
+    # coverage has no presence support, so it can still match.
     weak_or_non_built = (dw_class != "built") | dw_probability.isna() | (dw_probability < STRONG_BUILT_PROBABILITY)
-    rule_a = alpha_outlier & weak_or_non_built & (geometry_confidence != "high")
+    no_presence_support = ~(presence >= GOOGLE25D_HIGH_PRESENCE)
+    rule_a = alpha_outlier & weak_or_non_built & no_presence_support & (geometry_confidence != "high")
 
     # Rule B: low Google 2.5D presence (max over the footprint) on a footprint
     # dated on/before the Google image, or undated (ML-derived Overture
