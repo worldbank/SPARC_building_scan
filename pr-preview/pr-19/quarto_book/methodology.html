@@ -151,6 +151,8 @@ ul.task-list li input[type="checkbox"] {
   <li><a href="#measure-settled-area-change" id="toc-measure-settled-area-change" class="nav-link" data-scroll-target="#measure-settled-area-change">3.3. Measure settled-area change</a></li>
   <li><a href="#flag-outdated-segments" id="toc-flag-outdated-segments" class="nav-link" data-scroll-target="#flag-outdated-segments">3.4. Flag outdated segments</a></li>
   <li><a href="#outputs-2" id="toc-outputs-2" class="nav-link" data-scroll-target="#outputs-2">Outputs</a></li>
+  <li><a href="#hexagon-statistics" id="toc-hexagon-statistics" class="nav-link" data-scroll-target="#hexagon-statistics">Hexagon statistics</a></li>
+  <li><a href="#shared-building-layer" id="toc-shared-building-layer" class="nav-link" data-scroll-target="#shared-building-layer">Shared building layer</a></li>
   </ul></li>
   </ul>
 </nav>
@@ -485,20 +487,20 @@ ul.task-list li input[type="checkbox"] {
 </section>
 <section id="detect-embedding-outliers" class="level3">
 <h3 class="anchored" data-anchor-id="detect-embedding-outliers">2.2. Detect embedding outliers</h3>
-<p>Footprints whose embeddings differ markedly from the rest of the city are likely to be something other than a building (e.g., vegetation, bare ground, or water). We standardize the 64 embedding bands and fit an Isolation Forest (<strong>300</strong> estimators, contamination rate of <strong>0.05</strong>), which labels the most anomalous 5% of footprints in each city as candidate outliers. These candidates are then narrowed by the conditions in 2.3.</p>
+<p>Footprints whose embeddings differ markedly from the rest of the city are likely to be something other than a building (e.g., vegetation, bare ground, or water). We standardize the 64 embedding bands and fit an Isolation Forest (<strong>300</strong> estimators, contamination rate of <strong>0.05</strong>), which labels the most anomalous 5% of footprints in each city as candidate outliers. Footprints are fitted in a fixed order (by source feature ID), so the same data always gives the same outliers. These candidates are then narrowed by the conditions in 2.3.</p>
 </section>
 <section id="drop-false-positives" class="level3">
 <h3 class="anchored" data-anchor-id="drop-false-positives">2.3. Drop false positives</h3>
 <p>Both conditions and the date safeguard use a single reference date: <strong>2023-06-30</strong>, the date of the Google 2.5D image. A footprint mapped after it cannot be expected to appear in that image.</p>
 <p>A footprint is removed when either of two conditions holds:</p>
 <ul>
-<li><strong>Embedding evidence:</strong> the footprint is an embedding outlier, its top Dynamic World class is not built (or is built with a probability below <strong>0.6</strong>), and its geometry confidence is not high.</li>
+<li><strong>Embedding evidence:</strong> the footprint is a clear embedding outlier (Isolation Forest score ≥ <strong>0.025</strong>; footprints just past the 5% cut change between runs, so they are not used), its top Dynamic World class is not built (or is built with a probability below <strong>0.3</strong>), its Google 2.5D building presence is below <strong>0.5</strong> (or unavailable), and its geometry confidence is not high.</li>
 <li><strong>Presence evidence:</strong> its Google 2.5D building presence (maximum over the footprint) is <strong>≤ 0.1</strong>, and its footprint date is on or before <strong>2023-06-30</strong> or it has no date. Undated footprints are the machine-learning footprints Overture takes from Google and Microsoft. Footprints with no Google 2.5D coverage are not tested.</li>
 </ul>
 <p>Two safeguards override both conditions. A footprint is always kept if:</p>
 <ul>
 <li>it is an OpenStreetMap footprint dated after <strong>2023-06-30</strong>, or</li>
-<li>its top Dynamic World class is built with a probability of at least <strong>0.6</strong>.</li>
+<li>its top Dynamic World class is built with a probability of at least <strong>0.3</strong>. Dynamic World is a 10 m annual mean, so small buildings rarely reach high “built” probabilities.</li>
 </ul>
 <p>Only OSM dates are trusted for the safeguard: for other Overture sources, <code>update_time</code> records when a record was ingested, not when the building was captured, and it varies between Overture releases.</p>
 </section>
@@ -621,6 +623,127 @@ ul.task-list li input[type="checkbox"] {
 <li><code>wsf/</code>: the clipped, reprojected WSF Tracker raster</li>
 <li><code>segments/</code>: segments with baseline, then with settled-area statistics, at each stage</li>
 </ul>
+</section>
+<section id="hexagon-statistics" class="level3">
+<h3 class="anchored" data-anchor-id="hexagon-statistics">Hexagon statistics</h3>
+<p>The stage <code>5_export_hexagons.py</code> writes <code>&lt;data-root&gt;/&lt;city&gt;/outputs/hexagons.gpkg</code> (layer <code>hexagons</code>, WGS84): one row per hexagon (H3 resolution 9, the segments supplied to this step) with the outdated-segment results from <code>outdated_segments.gpkg</code> plus building growth and height statistics. Columns that are the same on every row (thresholds, period years) or duplicate another column (<code>baseline_epoch</code>, <code>n_height</code>) are left out; <code>outdated_segments.gpkg</code> keeps them. Buildings are counted in the hexagon that contains their interior point; WSF years are rounded down to whole years.</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Column</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>n_new_10y</code>, <code>n_new_5y</code></td>
+<td>Buildings first detected as built-up in the last 10 / 5 calendar years, ending at the WSF release’s last year (2017–2026 and 2022–2026 for the July 2026 release)</td>
+</tr>
+<tr class="even">
+<td><code>n_no_year</code>, <code>pct_no_year</code></td>
+<td>Buildings with no WSF year, as a count and share</td>
+</tr>
+<tr class="odd">
+<td><code>cagr_10y</code>, <code>cagr_5y</code></td>
+<td>Compound annual growth of buildings with a WSF year, (all / pre-period)^(1/years) − 1; empty when fewer than 10 buildings predate the period</td>
+</tr>
+<tr class="even">
+<td><code>pct_new_10y</code>, <code>pct_new_5y</code></td>
+<td>Share of buildings with a WSF year that are new in the period</td>
+</tr>
+<tr class="odd">
+<td><code>new_per_km2_10y</code>, <code>new_per_km2_5y</code></td>
+<td>New buildings per km² of hexagon</td>
+</tr>
+<tr class="even">
+<td><code>mean_height_m</code>, <code>median_height_m</code></td>
+<td>Mean and median best available height (<code>height_best_m</code>); empty when fewer than 5 buildings have a height</td>
+</tr>
+<tr class="odd">
+<td><code>pct_with_height</code></td>
+<td>Share of buildings with a height</td>
+</tr>
+<tr class="even">
+<td><code>area_km2</code></td>
+<td>Hexagon area</td>
+</tr>
+</tbody>
+</table>
+<p>Total building count and density are the <code>building_count</code> and <code>building_density_per_km2</code> columns from <code>outdated_segments.gpkg</code>.</p>
+</section>
+<section id="shared-building-layer" class="level3">
+<h3 class="anchored" data-anchor-id="shared-building-layer">Shared building layer</h3>
+<p>The last stage (<code>4_export_buildings.py</code>) writes the building footprints meant for external users to <code>&lt;data-root&gt;/&lt;city&gt;/outputs/building_footprints.gpkg</code>: one layer, <code>buildings</code>, in WGS84 (EPSG:4326), with a curated set of columns. Model internals (embeddings, outlier scores, neighbour statistics, per-source raster values) are left out; the full attribute set remains in <code>best_available_footprints_cleaned.gpkg</code>.</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 50%">
+<col style="width: 50%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Column</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>building_id</code></td>
+<td>Building identifier (unique within a run)</td>
+</tr>
+<tr class="even">
+<td><code>source</code>, <code>source_id</code>, <code>license</code></td>
+<td>Dataset the geometry comes from (OpenStreetMap, Google Open Buildings, Microsoft ML Buildings, 3D-GloBFP), its original feature ID, and its license</td>
+</tr>
+<tr class="odd">
+<td><code>footprint_date</code>, <code>footprint_date_basis</code></td>
+<td>Footprint date and what it means: last OSM edit, 3D-GloBFP 2020 vintage, or unknown</td>
+</tr>
+<tr class="even">
+<td><code>area_m2</code>, <code>geometry_confidence</code></td>
+<td>Footprint area and geometry confidence (1.4)</td>
+</tr>
+<tr class="odd">
+<td><code>height_m</code>, <code>height_source</code>, <code>height_confidence</code></td>
+<td>Best available height, its source and confidence (1.4)</td>
+</tr>
+<tr class="even">
+<td><code>review_required</code></td>
+<td>Low geometry confidence, or height sources disagreeing by more than 5 m</td>
+</tr>
+<tr class="odd">
+<td><code>google_building_presence</code></td>
+<td>Google 2.5D building presence, maximum over the footprint</td>
+</tr>
+<tr class="even">
+<td><code>dw_top_class</code>, <code>dw_built_probability</code></td>
+<td>Dynamic World dominant class and “built” probability</td>
+</tr>
+<tr class="odd">
+<td><code>embedding_outlier</code></td>
+<td>Clear AlphaEarth embedding outlier (score ≥ 0.025)</td>
+</tr>
+<tr class="even">
+<td><code>corroborated_3dglobfp</code></td>
+<td>Overlapped by an independent 3D-GloBFP footprint</td>
+</tr>
+<tr class="odd">
+<td><code>building_evidence</code></td>
+<td>Supporting signals present: <code>google_presence</code> (presence ≥ 0.5), <code>dw_built</code> (top class built, probability ≥ 0.3), <code>3dglobfp</code> (corroborated), <code>osm_recent</code> (OSM dated after 2023-06-30). Empty when the footprint was kept only because no cleaning rule matched</td>
+</tr>
+<tr class="even">
+<td><code>wsf_year</code>, <code>wsf_method</code></td>
+<td>Year the location was first detected as built-up by WSF, and how it was assigned (3.2)</td>
+</tr>
+<tr class="odd">
+<td><code>segment_id</code></td>
+<td>Segment the building falls in (links to <code>outdated_segments.gpkg</code>)</td>
+</tr>
+</tbody>
+</table>
 
 
 </section>
