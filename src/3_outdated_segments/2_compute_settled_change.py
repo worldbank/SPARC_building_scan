@@ -32,12 +32,12 @@ def run(city, args) -> None:
     segments_dir = city.sources_dir / "segments"
     input_gpkg = segments_dir / f"{city.slug}_segments_baseline.gpkg"
     output_gpkg = segments_dir / f"{city.slug}_segments_settled_area.gpkg"
+    wsf_path = city.sources_dir / "wsf" / f"{city.slug}_wsf.tif"
     if not input_gpkg.exists():
         raise FileNotFoundError(f"{input_gpkg} not found. Run 1_sample_building_wsf_year.py first.")
-    if skip_existing(output_gpkg, args.force):
+    if skip_existing(output_gpkg, args.force, [input_gpkg, wsf_path]):
         return
 
-    wsf_path = city.sources_dir / "wsf" / f"{city.slug}_wsf.tif"
     if not wsf_path.exists():
         raise FileNotFoundError(f"{wsf_path} not found. Run 0_download_wsf.py first.")
 

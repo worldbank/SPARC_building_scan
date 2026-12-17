@@ -4,48 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from city_workspace import LOG_FILENAME, add_data_root_arg, enable_logging, resolve_data_root, slugify  # noqa: E402
+from city_workspace import LOG_FILENAME, add_data_root_arg, enable_logging, resolve_data_root, run_step, slugify  # noqa: E402
 
 
 SCRIPTS = Path(__file__).resolve().parent
-WORKFLOW = SCRIPTS.parent
-
-
-def display_path(value: str) -> str:
-    """Shorten a path under WORKFLOW to a ./-relative form for display."""
-    try:
-        return f"./{Path(value).relative_to(WORKFLOW)}"
-    except ValueError:
-        return value
-
-
-def format_command(command: list[str]) -> str:
-    """Render a command as one flag (plus its value, if any) per line."""
-    lines = [" ".join(display_path(token) for token in command[:2])]
-    index = 2
-    while index < len(command):
-        token = command[index]
-        has_value = index + 1 < len(command) and not command[index + 1].startswith("--")
-        if has_value:
-            lines.append(f"{token} {command[index + 1]}")
-            index += 2
-        else:
-            lines.append(token)
-            index += 1
-    return " \\\n    ".join(lines)
-
-
-def run(command: list[str]) -> None:
-    # print(f"\n--- run_workflow.py: starting {Path(command[1]).name} ---")
-    print(f"\nRunning:\n    {format_command(command)}", flush=True)
-    completed = subprocess.run(command, cwd=WORKFLOW)
-    if completed.returncode:
-        raise SystemExit(completed.returncode)
 
 
 def main() -> None:
@@ -55,10 +21,12 @@ def main() -> None:
     parser.add_argument("--city-slug")
     parser.add_argument("--aoi", required=True)
     parser.add_argument("--aoi-layer")
-    parser.add_argument("--segments")
-    parser.add_argument("--segments-layer")
     parser.add_argument("--analysis-crs")
     parser.add_argument("--overture-cli")
+    parser.add_argument(
+        "--overture-release",
+        help="Overture release to download, e.g. 2026-11-18.0 (default: latest)",
+    )
     parser.add_argument("--skip-overture", action="store_true")
     parser.add_argument("--skip-3d-globfp", action="store_true")
     parser.add_argument(
@@ -80,56 +48,34 @@ def main() -> None:
     slug = args.city_slug or slugify(args.city_name)
     data_root = resolve_data_root(args.data_root)
     enable_logging(data_root / slug / LOG_FILENAME)
+    common = ["--data-root", str(data_root)]
+    force = ["--force"] if args.force else []
 
     prepare = [
         sys.executable, str(SCRIPTS / "prepare_city.py"),
         "--city-name", args.city_name, "--country", args.country,
-        "--city-slug", slug, "--aoi", str(Path(args.aoi).resolve()),
-        "--data-root", str(data_root),
+        "--city-slug", slug, "--aoi", str(Path(args.aoi).resolve()), *common,
     ]
-    for flag, value in [
-        ("--aoi-layer", args.aoi_layer),
-        ("--segments", str(Path(args.segments).resolve()) if args.segments else None),
-        ("--segments-layer", args.segments_layer),
-        ("--analysis-crs", args.analysis_crs),
-    ]:
+    for flag, value in [("--aoi-layer", args.aoi_layer), ("--analysis-crs", args.analysis_crs)]:
         if value:
             prepare.extend([flag, value])
-    run(prepare)
+    run_step(prepare)
 
     if not args.skip_overture:
-        command = [
-            sys.executable, str(SCRIPTS / "download_overture.py"), "--city", slug,
-            "--data-root", str(data_root),
-        ]
+        command = [sys.executable, str(SCRIPTS / "download_overture.py"), "--city", slug, *common, *force]
         if args.overture_cli:
             command.extend(["--overture-cli", args.overture_cli])
-        if args.force:
-            command.append("--force")
-        run(command)
+        if args.overture_release:
+            command.extend(["--release", args.overture_release])
+        run_step(command)
 
     if not args.skip_3d_globfp:
-        command = [
-            sys.executable, str(SCRIPTS / "download_3d_globfp.py"), "--city", slug,
-            "--data-root", str(data_root),
-        ]
-        if args.force:
-            command.append("--force")
-        run(command)
+        run_step([sys.executable, str(SCRIPTS / "download_3d_globfp.py"), "--city", slug, *common, *force])
 
-    command = [
-        sys.executable, str(SCRIPTS / "build_integrated_footprints.py"), "--city", slug,
-        "--data-root", str(data_root),
-    ]
-    if args.force:
-        command.append("--force")
-    run(command)
+    run_step([sys.executable, str(SCRIPTS / "build_integrated_footprints.py"), "--city", slug, *common, *force])
 
     if not args.skip_raster_heights:
-        command = [
-            sys.executable, str(SCRIPTS / "acquire_height_sources.py"), "--city", slug,
-            "--data-root", str(data_root),
-        ]
+        command = [sys.executable, str(SCRIPTS / "acquire_height_sources.py"), "--city", slug, *common]
         for enabled, flag in [
             (args.skip_google_height, "--skip-google"),
             (args.skip_tempo_height, "--skip-tempo"),
@@ -139,10 +85,9 @@ def main() -> None:
         ]:
             if enabled:
                 command.append(flag)
-        run(command)
-        run([
-            sys.executable, str(SCRIPTS / "enrich_raster_heights.py"), "--city", slug,
-            "--data-root", str(data_root),
+        run_step(command)
+        run_step([
+            sys.executable, str(SCRIPTS / "enrich_raster_heights.py"), "--city", slug, *common, *force,
             "--google-presence-threshold", str(args.google_presence_threshold),
             "--tempo-density-threshold", str(args.tempo_density_threshold),
         ])

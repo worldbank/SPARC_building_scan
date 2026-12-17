@@ -44,6 +44,8 @@ python 3_outdated_segments/run_workflow.py ^
   --segments-id-field newid ^
   --force
 
+#Juba
+
 .venv\Scripts\python.exe ./2_data_cleaning\2_drop_false_positives.py ^
   --city malakal ^
   --data-root C:\Users\WB514197\tmp\sparc\workflow ^
@@ -59,21 +61,22 @@ python 2_data_cleaning/run_workflow.py ^
   --city "juba" ^
   --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
   --ee-project sparc-512301 ^
-  --force
+  --force  
+
+# Malakal 
+
+python 1_data_integration/run_workflow.py ^
+  --city-name "Malakal" ^
+  --aoi C:/Users/WB514197/tmp/sparc/data/malakal/Malakal_AOI_2.gpkg ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --skip-gba-height
+
+python 2_data_cleaning/run_workflow.py ^
+  --city "malakal" ^
+  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
+  --ee-project sparc-512301
 
 python 3_outdated_segments/run_workflow.py ^
   --city "malakal" ^
   --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
-  --segments C:/Users/WB514197/tmp/sparc/data/malakal/h3_cells_res9_filled.geojson ^
-  --segments-id-field h3 ^
-  --force
-
-python 3_outdated_segments/run_workflow.py ^
-  --city "malakal" ^
-  --data-root C:/Users/WB514197/tmp/sparc/workflow/ ^
-  --segments C:/Users/WB514197/tmp/sparc/data/malakal/h3_cells_res9_filled.geojson ^
-  --segments-id-field h3
-  
-  
-   ^
-  --force
+  --segments C:/Users/WB514197/tmp/sparc/data/malakal/h3_cells_res9_filled.geojson
