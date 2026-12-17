@@ -242,6 +242,23 @@ Outputs are written to `<data-root>/<city>/outputs/outdated_segments.gpkg`: segm
 - `wsf/`: the clipped, reprojected WSF Tracker raster
 - `segments/`: segments with baseline, then with settled-area statistics, at each stage
 
+### Hexagon statistics
+
+The stage `5_export_hexagons.py` writes `<data-root>/<city>/outputs/hexagons.gpkg` (layer `hexagons`, WGS84): one row per hexagon (H3 resolution 9, the segments supplied to this step) with the outdated-segment results from `outdated_segments.gpkg` plus building growth and height statistics. Columns that are the same on every row (thresholds, period years) or duplicate another column (`baseline_epoch`, `n_height`) are left out; `outdated_segments.gpkg` keeps them. Buildings are counted in the hexagon that contains their interior point; WSF years are rounded down to whole years.
+
+| Column | Description |
+|---|---|
+| `n_new_10y`, `n_new_5y` | Buildings first detected as built-up in the last 10 / 5 calendar years, ending at the WSF release's last year (2017–2026 and 2022–2026 for the July 2026 release) |
+| `n_no_year`, `pct_no_year` | Buildings with no WSF year, as a count and share |
+| `cagr_10y`, `cagr_5y` | Compound annual growth of buildings with a WSF year, (all / pre-period)^(1/years) − 1; empty when fewer than 10 buildings predate the period |
+| `pct_new_10y`, `pct_new_5y` | Share of buildings with a WSF year that are new in the period |
+| `new_per_km2_10y`, `new_per_km2_5y` | New buildings per km² of hexagon |
+| `mean_height_m`, `median_height_m` | Mean and median best available height (`height_best_m`); empty when fewer than 5 buildings have a height |
+| `pct_with_height` | Share of buildings with a height |
+| `area_km2` | Hexagon area |
+
+Total building count and density are the `building_count` and `building_density_per_km2` columns from `outdated_segments.gpkg`.
+
 ### Shared building layer
 
 The last stage (`4_export_buildings.py`) writes the building footprints meant for external users to `<data-root>/<city>/outputs/building_footprints.gpkg`: one layer, `buildings`, in WGS84 (EPSG:4326), with a curated set of columns. Model internals (embeddings, outlier scores, neighbour statistics, per-source raster values) are left out; the full attribute set remains in `best_available_footprints_cleaned.gpkg`.
